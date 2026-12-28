@@ -1,6 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
+import 'package:crypto/crypto.dart';
+import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:path/path.dart' as p;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
@@ -190,108 +195,426 @@ class _PortablePathProvider extends PathProviderPlatform {
       _delegate.getExternalStoragePaths(type: type);
 }
 
+typedef _CreateMutexNative = Pointer<Void> Function(
+  Pointer<Void> attributes,
+  Int32 initialOwner,
+  Pointer<Utf16> name,
+);
+typedef _CreateMutexDart = Pointer<Void> Function(
+  Pointer<Void> attributes,
+  int initialOwner,
+  Pointer<Utf16> name,
+);
+
+typedef _WaitForSingleObjectNative = Uint32 Function(
+  Pointer<Void> handle,
+  Uint32 milliseconds,
+);
+typedef _WaitForSingleObjectDart = int Function(
+  Pointer<Void> handle,
+  int milliseconds,
+);
+
+typedef _ReleaseMutexNative = Int32 Function(Pointer<Void> handle);
+typedef _ReleaseMutexDart = int Function(Pointer<Void> handle);
+
+typedef _CloseHandleNative = Int32 Function(Pointer<Void> handle);
+typedef _CloseHandleDart = int Function(Pointer<Void> handle);
+
+typedef _ReplaceFileNative = Int32 Function(
+  Pointer<Utf16> replacedFile,
+  Pointer<Utf16> replacementFile,
+  Pointer<Utf16> backupFile,
+  Uint32 replaceFlags,
+  Pointer<Void> exclude,
+  Pointer<Void> reserved,
+);
+typedef _ReplaceFileDart = int Function(
+  Pointer<Utf16> replacedFile,
+  Pointer<Utf16> replacementFile,
+  Pointer<Utf16> backupFile,
+  int replaceFlags,
+  Pointer<Void> exclude,
+  Pointer<Void> reserved,
+);
+
+/// Windows 文件替换与进程间协调所需的最小 Win32 API。
+class _WindowsPrefsApi {
+  _WindowsPrefsApi._(DynamicLibrary kernel32) {
+    _createMutex = kernel32
+        .lookupFunction<_CreateMutexNative, _CreateMutexDart>('CreateMutexW');
+    _waitForSingleObject = kernel32
+        .lookupFunction<_WaitForSingleObjectNative, _WaitForSingleObjectDart>(
+          'WaitForSingleObject',
+        );
+    _releaseMutex = kernel32
+        .lookupFunction<_ReleaseMutexNative, _ReleaseMutexDart>('ReleaseMutex');
+    _closeHandle = kernel32
+        .lookupFunction<_CloseHandleNative, _CloseHandleDart>('CloseHandle');
+    _replaceFile = kernel32
+        .lookupFunction<_ReplaceFileNative, _ReplaceFileDart>('ReplaceFileW');
+  }
+
+  static _WindowsPrefsApi? _instance;
+  static _WindowsPrefsApi get instance =>
+      _instance ??= _WindowsPrefsApi._(DynamicLibrary.open('kernel32.dll'));
+
+  late final _CreateMutexDart _createMutex;
+  late final _WaitForSingleObjectDart _waitForSingleObject;
+  late final _ReleaseMutexDart _releaseMutex;
+  late final _CloseHandleDart _closeHandle;
+  late final _ReplaceFileDart _replaceFile;
+
+  Pointer<Void>? createMutex(String name) {
+    final nativeName = name.toNativeUtf16();
+    try {
+      return _createMutex(Pointer<Void>.fromAddress(0), 0, nativeName);
+    } finally {
+      malloc.free(nativeName);
+    }
+  }
+
+  int waitForSingleObject(Pointer<Void> handle) =>
+      _waitForSingleObject(handle, _mutexTimeout.inMilliseconds);
+
+  bool releaseMutex(Pointer<Void> handle) => _releaseMutex(handle) != 0;
+
+  bool closeHandle(Pointer<Void> handle) => _closeHandle(handle) != 0;
+
+  bool replaceFile(String replacedPath, String replacementPath) {
+    final replaced = replacedPath.toNativeUtf16();
+    final replacement = replacementPath.toNativeUtf16();
+    final noBackup = Pointer<Utf16>.fromAddress(0);
+    final noExclude = Pointer<Void>.fromAddress(0);
+    final noReserved = Pointer<Void>.fromAddress(0);
+    try {
+      // 同目录、同卷原子替换；失败时 Win32 保留旧主文件和 replacement。
+      return _replaceFile(
+            replaced,
+            replacement,
+            noBackup,
+            0,
+            noExclude,
+            noReserved,
+          ) !=
+          0;
+    } finally {
+      malloc.free(replaced);
+      malloc.free(replacement);
+    }
+  }
+}
+
+const _waitObject0 = 0;
+const _waitAbandoned0 = 0x80;
+const _mutexTimeout = Duration(seconds: 10);
+
+// 仅在后台 isolate 调用。Win32 mutex 归线程所有，从获取到释放不能 await。
+Pointer<Void>? _acquirePortablePrefsMutex(String name) {
+  try {
+    final api = _WindowsPrefsApi.instance;
+    final handle = api.createMutex(name);
+    if (handle == null) return null;
+
+    try {
+      final result = api.waitForSingleObject(handle);
+      if (result == _waitObject0 || result == _waitAbandoned0) return handle;
+    } catch (_) {}
+
+    try {
+      api.closeHandle(handle);
+    } catch (_) {}
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+void _releasePortablePrefsMutex(Pointer<Void> handle) {
+  try {
+    _WindowsPrefsApi.instance.releaseMutex(handle);
+  } catch (_) {}
+  try {
+    _WindowsPrefsApi.instance.closeHandle(handle);
+  } catch (_) {}
+}
+
 /// shared_preferences 的 Windows 实现固定读 `PathProviderWindows()`，不跟随
 /// [PathProviderPlatform.instance]，所以这里自带一个同样格式（JSON 全量映射）
 /// 的文件存储，把 `shared_preferences.json` 落到便携目录。
 class PortablePrefsStore extends SharedPreferencesStorePlatform {
-  PortablePrefsStore(this.root);
+  factory PortablePrefsStore(
+    String root, {
+    bool Function(File mainFile, File tempFile)? replace,
+  }) => PortablePrefsStore._(root, replace);
+
+  PortablePrefsStore._(this.root, this._replace)
+    : _rootPath = p.normalize(p.absolute(root));
 
   final String root;
+  final String _rootPath;
+  final bool Function(File mainFile, File tempFile)? _replace;
+
   static const _defaultPrefix = 'flutter.';
+  static final Map<String, Future<void>> _rootTails = {};
 
   Map<String, Object>? _cache;
+  int _cacheEpoch = 0;
+
+  String get _rootIdentity =>
+      Platform.isWindows ? _rootPath.toLowerCase() : _rootPath;
+
+  late final String _rootId = sha256
+      .convert(utf8.encode(_rootIdentity))
+      .toString();
+
+  String get _mutexName => 'Local\\MisaTV.PortablePrefs.$_rootId';
 
   /// 丢弃文件缓存，下次读取重新从磁盘加载。
   ///
   /// 独立播放器窗口是另一个 Flutter 引擎/isolate，它写回的历史与设置
   /// 主窗口看不到；同步前必须先让本 isolate 的缓存失效。
-  void invalidateCache() => _cache = null;
+  void invalidateCache() {
+    _cache = null;
+    _cacheEpoch++;
+  }
 
-  File get _file => File(p.join(root, 'shared_preferences.json'));
+  File get _file => File(p.join(_rootPath, 'shared_preferences.json'));
 
-  Future<Map<String, Object>> _load() async {
-    final cached = _cache;
-    if (cached != null) return cached;
+  /// 同一 isolate 内按 root 串行；每个队列尾只表示“前面已结束”，不传播异常。
+  static Future<T> _serializedByRoot<T>(
+    String rootId,
+    Future<T> Function() action,
+  ) {
+    final previous = _rootTails[rootId] ?? Future<void>.value();
+    final gate = Completer<void>();
+    final result = previous.then((_) async {
+      try {
+        return await action();
+      } finally {
+        if (identical(_rootTails[rootId], gate.future)) {
+          _rootTails.remove(rootId);
+        }
+        gate.complete();
+      }
+    });
+    _rootTails[rootId] = gate.future;
+    return result;
+  }
+
+  // 播放期间每秒重读权限，每 5 秒保存进度。只发送路径和本次变更，
+  // 不捕获包含整份偏好缓存的 this；由 Isolate.run 移交最新快照。
+  static Future<Map<String, Object>?> _windowsTransaction(
+    String path,
+    bool Function(File, File)? replace,
+    void Function(Map<String, Object>)? update,
+  ) => Isolate.run(() {
+    final store = PortablePrefsStore._(path, replace);
+    final mutex = _acquirePortablePrefsMutex(store._mutexName);
+    if (mutex == null) {
+      // 无锁只能读，禁止恢复或覆盖主文件。
+      return update == null ? store._loadSync(persistRecovery: false) : null;
+    }
+    try {
+      final data = store._loadSync();
+      if (update != null) {
+        update(data);
+        if (!store._saveSync(data)) return null;
+      }
+      return data;
+    } finally {
+      _releasePortablePrefsMutex(mutex);
+    }
+  }, debugName: 'MisaTV portable preferences');
+
+  Map<String, Object>? _decodePreferences(String raw) {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    final data = <String, Object>{};
+    for (final entry in decoded.entries) {
+      final value = entry.value;
+      if (value != null) data[entry.key.toString()] = value as Object;
+    }
+    return data;
+  }
+
+  Future<Map<String, Object>> _load({
+    bool forceReload = false,
+    bool persistRecovery = true,
+  }) async {
+    if (!forceReload) {
+      final cached = _cache;
+      if (cached != null) return cached;
+    }
+
+    final epoch = _cacheEpoch;
     final data = <String, Object>{};
     try {
       final file = _file;
       var raw = '';
-      if (file.existsSync()) raw = await file.readAsString();
-      // 主文件为空 / 损坏时，尝试从上次中断的 .tmp 恢复：
-      // 进程在 rename 之前被强杀会留下完整的 .tmp，里面才是最新数据。
+      if (await file.exists()) raw = await file.readAsString();
+      File? recoveryFile;
+      var recovered = false;
+
+      // 只有空主文件才尝试 .tmp；正常主文件绝不读取陈旧 .tmp。
       if (raw.trim().isEmpty) {
         final temp = File('${file.path}.tmp');
-        if (temp.existsSync()) {
+        if (await temp.exists()) {
           try {
-            final recovered = await temp.readAsString();
-            if (recovered.trim().isNotEmpty) {
-              raw = recovered;
-              // 恢复成功后立即落成正式文件，避免下次再走这条路径。
-              try {
-                await temp.copy(file.path);
-              } catch (_) {}
+            final recoveredRaw = await temp.readAsString();
+            if (recoveredRaw.trim().isNotEmpty) {
+              final recoveredData = _decodePreferences(recoveredRaw);
+              if (recoveredData != null) {
+                data.addAll(recoveredData);
+                recoveryFile = temp;
+                recovered = true;
+              }
             }
           } catch (_) {}
         }
       }
-      if (raw.isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          for (final entry in decoded.entries) {
-            final value = entry.value;
-            if (value != null) data[entry.key.toString()] = value as Object;
-          }
-        }
+
+      if (!recovered && raw.isNotEmpty) {
+        data.addAll(_decodePreferences(raw) ?? const <String, Object>{});
+      }
+
+      if (recovered && persistRecovery && recoveryFile != null) {
+        // 恢复也是一次写事务，必须经过安全替换，不能 copy 覆盖主文件。
+        try {
+          await _replaceFiles(file, recoveryFile);
+        } catch (_) {}
       }
     } catch (_) {
       // 损坏时按空偏好处理（与原插件一致）
     }
-    return _cache = data;
+    // 读取期间若有人显式 invalidateCache，不用旧结果重新填回缓存。
+    if (epoch == _cacheEpoch) _cache = data;
+    return data;
+  }
+
+  Future<bool> _replaceFiles(File file, File temp) async {
+    final replace = _replace;
+    if (replace != null) return replace(file, temp);
+
+    if (!Platform.isWindows) {
+      // POSIX rename 原子覆盖同目录目标。
+      await temp.rename(file.path);
+      return true;
+    }
+
+    if (!await file.exists()) {
+      // 首次写入没有旧文件可替换；同目录 rename 同样是原子移动。
+      await temp.rename(file.path);
+      return true;
+    }
+
+    // Windows 覆盖已有文件只能用 ReplaceFileW，绝不能 DeleteFile + rename。
+    return _WindowsPrefsApi.instance.replaceFile(file.path, temp.path);
+  }
+
+  bool _replaceFilesSync(File file, File temp) {
+    final replace = _replace;
+    if (replace != null) return replace(file, temp);
+
+    if (!Platform.isWindows || !file.existsSync()) {
+      temp.renameSync(file.path);
+      return true;
+    }
+
+    return _WindowsPrefsApi.instance.replaceFile(file.path, temp.path);
   }
 
   Future<bool> _save(Map<String, Object> data) async {
     final file = _file;
-    // 原子写：先写临时文件再 rename 覆盖。
-    //
-    // 直接 writeAsString 覆盖原文件时，进程若在这期间被强杀（关窗走
-    // TerminateProcess，见 windows/runner/main.cpp），文件会被截断成 0 字节。
-    // 下次启动读到空内容 → 订阅 / 收藏 / 历史 / 登录态全部"消失"。
-    // rename 是同一卷上的原子替换：要么是旧内容，要么是新内容，不会是半截。
     final temp = File('${file.path}.tmp');
     try {
       await file.parent.create(recursive: true);
       await temp.writeAsString(jsonEncode(data), flush: true);
-      if (file.existsSync()) {
-        // Windows 上 rename 覆盖已存在文件会失败，先删再改名。
-        // 两步之间仍可能被杀，但此时旧文件已完整写入磁盘，最坏情况是
-        // 停留在「旧版本」，而不是「空文件」。
-        try {
-          file.deleteSync();
-        } catch (_) {}
-      }
-      await temp.rename(file.path);
-      return true;
+      return await _replaceFiles(file, temp);
     } catch (_) {
-      try {
-        if (temp.existsSync()) temp.deleteSync();
-      } catch (_) {}
+      // 不删除 .tmp：替换失败时它保留最新数据，旧主文件也保持不动。
       return false;
     }
   }
 
-  @override
-  Future<bool> setValue(String valueType, String key, Object value) async {
-    final data = await _load();
-    data[key] = value;
-    return _save(data);
+  bool _saveSync(Map<String, Object> data) {
+    final file = _file;
+    final temp = File('${file.path}.tmp');
+    try {
+      file.parent.createSync(recursive: true);
+      temp.writeAsStringSync(jsonEncode(data), flush: true);
+      return _replaceFilesSync(file, temp);
+    } catch (_) {
+      return false;
+    }
   }
 
-  @override
-  Future<bool> remove(String key) async {
-    final data = await _load();
-    data.remove(key);
-    return _save(data);
+  Map<String, Object> _loadSync({bool persistRecovery = true}) {
+    final data = <String, Object>{};
+    try {
+      final file = _file;
+      final raw = file.existsSync() ? file.readAsStringSync() : '';
+      File? recoveryFile;
+      var recovered = false;
+
+      if (raw.trim().isEmpty) {
+        final temp = File('${file.path}.tmp');
+        if (temp.existsSync()) {
+          try {
+            final recoveredRaw = temp.readAsStringSync();
+            if (recoveredRaw.trim().isNotEmpty) {
+              final recoveredData = _decodePreferences(recoveredRaw);
+              if (recoveredData != null) {
+                data.addAll(recoveredData);
+                recoveryFile = temp;
+                recovered = true;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
+      if (!recovered && raw.isNotEmpty) {
+        data.addAll(_decodePreferences(raw) ?? const <String, Object>{});
+      }
+
+      if (recovered && persistRecovery && recoveryFile != null) {
+        try {
+          _replaceFilesSync(file, recoveryFile);
+        } catch (_) {}
+      }
+    } catch (_) {
+      // 损坏时按空偏好处理（与原插件一致）
+    }
+    return data;
   }
+
+  Future<bool> _mutate(void Function(Map<String, Object>) update) =>
+      _serializedByRoot(_rootId, () async {
+        final epoch = _cacheEpoch;
+        // 写事务必须忽略旧 cache，在锁内读取其它实例/窗口刚落盘的数据。
+        Map<String, Object>? data;
+        if (Platform.isWindows) {
+          data = await _windowsTransaction(_rootPath, _replace, update);
+        } else {
+          data = await _load(forceReload: true);
+          update(data);
+          if (!await _save(data)) data = null;
+        }
+        if (data == null) {
+          invalidateCache();
+          return false;
+        }
+        if (epoch == _cacheEpoch) _cache = data;
+        return true;
+      });
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) =>
+      _mutate((data) => data[key] = value);
+
+  @override
+  Future<bool> remove(String key) => _mutate((data) => data.remove(key));
 
   @override
   Future<bool> clear() => clearWithParameters(
@@ -304,15 +627,15 @@ class PortablePrefsStore extends SharedPreferencesStorePlatform {
   );
 
   @override
-  Future<bool> clearWithParameters(ClearParameters parameters) async {
+  Future<bool> clearWithParameters(ClearParameters parameters) {
     final filter = parameters.filter;
-    final data = await _load();
-    data.removeWhere(
-      (key, _) =>
-          key.startsWith(filter.prefix) &&
-          (filter.allowList?.contains(key) ?? true),
+    return _mutate(
+      (data) => data.removeWhere(
+        (key, _) =>
+            key.startsWith(filter.prefix) &&
+            (filter.allowList?.contains(key) ?? true),
+      ),
     );
-    return _save(data);
   }
 
   @override
@@ -326,17 +649,31 @@ class PortablePrefsStore extends SharedPreferencesStorePlatform {
         GetAllParameters(filter: PreferencesFilter(prefix: prefix)),
       );
 
-  @override
-  Future<Map<String, Object>> getAllWithParameters(
+  Map<String, Object> _filtered(
+    Map<String, Object> data,
     GetAllParameters parameters,
-  ) async {
+  ) {
     final filter = parameters.filter;
-    final data = Map<String, Object>.from(await _load());
-    data.removeWhere(
+    final result = Map<String, Object>.from(data);
+    result.removeWhere(
       (key, _) =>
           !key.startsWith(filter.prefix) ||
           !(filter.allowList?.contains(key) ?? true),
     );
-    return data;
+    return result;
   }
+
+  @override
+  Future<Map<String, Object>> getAllWithParameters(
+    GetAllParameters parameters,
+  ) => _serializedByRoot(_rootId, () async {
+    final cached = _cache;
+    if (cached != null) return _filtered(cached, parameters);
+    final epoch = _cacheEpoch;
+    final data = Platform.isWindows
+        ? (await _windowsTransaction(_rootPath, _replace, null))!
+        : await _load();
+    if (epoch == _cacheEpoch) _cache = data;
+    return _filtered(data, parameters);
+  });
 }

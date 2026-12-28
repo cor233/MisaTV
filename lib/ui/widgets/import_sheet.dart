@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../services/file_dialog_service.dart';
@@ -11,7 +11,7 @@ import 'glass.dart';
 import 'name_input_dialog.dart';
 
 Future<ImportOutcome?> showImportConfigSheet(BuildContext context) async {
-  return showModalBottomSheet<ImportOutcome>(
+  final outcome = await showModalBottomSheet<ImportOutcome>(
     context: context,
     isScrollControlled: true,
     builder: (ctx) => Padding(
@@ -19,6 +19,20 @@ Future<ImportOutcome?> showImportConfigSheet(BuildContext context) async {
       child: const _ImportSheet(),
     ),
   );
+  // 所有入口（首页 / 设置）共用同一条成功提示：以前只有首页自己弹 SnackBar，
+  // 从设置里导入时转圈结束什么都不提示，看起来像没导入成功。
+  if (outcome == null || !context.mounted) return null;
+  final depot = outcome.depotChildCount > 0;
+  final message = depot
+      ? (outcome.profile.isLazy
+            ? '已导入多仓「${outcome.profile.depotName}」· '
+                  '${outcome.depotChildCount} 个子仓，正在后台加载「${outcome.profile.name}」'
+            : '已导入多仓「${outcome.profile.depotName}」· '
+                  '${outcome.depotChildCount} 个子仓，当前「${outcome.profile.name}」')
+      : '已导入 ${outcome.profile.name} · ${outcome.report.ok} 个可用站点'
+            '${outcome.report.degraded > 0 ? '，${outcome.report.degraded} 个降级' : ''}';
+  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  return outcome;
 }
 
 class _ImportSheet extends StatefulWidget {
@@ -141,32 +155,72 @@ class _ImportSheetState extends State<_ImportSheet>
                 ),
               ),
               const SizedBox(height: 6),
-              Text(
-                '点播源 ${preview.siteCount} 个 · 直播源 ${preview.liveCount} 条',
-                style: theme.textTheme.bodySmall,
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                children: [
-                  _PreviewStat(
-                    label: '新增',
-                    value: preview.added,
-                    color: theme.colorScheme.primary,
+              if (preview.isDepot) ...[
+                Text(
+                  '多仓 · ${preview.depotEntries.length} 个子仓',
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 220),
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final entry in preview.depotEntries)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            entry.name.trim().isEmpty ? entry.url : entry.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            entry.url,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall,
+                          ),
+                        ),
+                    ],
                   ),
-                  _PreviewStat(
-                    label: '删除',
-                    value: preview.removed,
-                    color: theme.colorScheme.error,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  '导入后仅加载第一个子仓；其余子仓切换时才拉取，不会合并全部站点。',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.62),
+                    height: 1.5,
                   ),
-                  _PreviewStat(
-                    label: '修改',
-                    value: preview.changed,
-                    color: theme.colorScheme.tertiary,
-                  ),
-                ],
-              ),
+                ),
+              ] else ...[
+                Text(
+                  '点播源 ${preview.siteCount} 个 · 直播源 ${preview.liveCount} 条',
+                  style: theme.textTheme.bodySmall,
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    _PreviewStat(
+                      label: '新增',
+                      value: preview.added,
+                      color: theme.colorScheme.primary,
+                    ),
+                    _PreviewStat(
+                      label: '删除',
+                      value: preview.removed,
+                      color: theme.colorScheme.error,
+                    ),
+                    _PreviewStat(
+                      label: '修改',
+                      value: preview.changed,
+                      color: theme.colorScheme.tertiary,
+                    ),
+                  ],
+                ),
+              ],
               if (preview.warnings.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 Text(
@@ -178,7 +232,9 @@ class _ImportSheetState extends State<_ImportSheet>
               ],
               const SizedBox(height: 12),
               Text(
-                '变更数量以当前点播订阅为基准；确认后才写入本地，取消不会改动现有配置。',
+                preview.isDepot
+                    ? '确认后才写入本地，取消不会改动现有配置。'
+                    : '变更数量以当前点播订阅为基准；确认后才写入本地，取消不会改动现有配置。',
                 style: theme.textTheme.labelSmall?.copyWith(
                   color: theme.colorScheme.onSurface.withValues(alpha: 0.62),
                   height: 1.5,
@@ -201,32 +257,38 @@ class _ImportSheetState extends State<_ImportSheet>
     );
   }
 
-  Future<void> _importLocal({required bool py}) async {
+  Future<void> _importLocal({String? script}) async {
     if (_loading) return;
     final app = AppScope.of(context);
     try {
-      if (py) {
+      if (script != null) {
+        final js = script == 'JS';
         final paths = await FileDialogService.pickFiles(
-          types: [FileDialogService.pyType],
+          types: [js ? FileDialogService.jsType : FileDialogService.pyType],
         );
-        if (paths == null || paths.isEmpty) return;
+        if (!mounted || paths == null || paths.isEmpty) return;
         setState(() {
           _loading = true;
           _error = null;
         });
-        final sites = await LocalImportService.pySites(paths);
+        final sites = await (js
+            ? LocalImportService.jsSites(paths)
+            : LocalImportService.pySites(paths));
         if (!mounted) return;
         final target = await showPyImportTargetDialog(
           context,
           profiles: [
             for (final profile in app.profiles)
-              if (!profile.isLiveOnly) profile,
+              if (!profile.isLiveOnly && !profile.isLazy) profile,
           ],
           initialProfileId: app.activeProfile?.id,
           suggestedName: sites.length == 1
               ? sites.first['name'].toString()
-              : (_name.text.trim().isEmpty ? '本地 PY 源' : _name.text.trim()),
+              : (_name.text.trim().isEmpty
+                    ? '本地 $script 源'
+                    : _name.text.trim()),
           fileCount: sites.length,
+          scriptLabel: script,
         );
         if (target == null || !mounted) {
           if (mounted) setState(() => _loading = false);
@@ -244,7 +306,9 @@ class _ImportSheetState extends State<_ImportSheet>
           }
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('已把 ${sites.length} 个 PY 源加入订阅「${target.name}」'),
+              content: Text(
+                '已把 ${sites.length} 个 $script 源加入订阅「${target.name}」',
+              ),
             ),
           );
           Navigator.of(context).pop();
@@ -259,15 +323,15 @@ class _ImportSheetState extends State<_ImportSheet>
         return;
       }
 
-      final path = await FileDialogService.pickFile(
-        types: [FileDialogService.jsonType],
-      );
-      if (path == null) return;
+      final selection = await FileDialogService.pickJsonConfig();
+      if (selection == null) return;
       setState(() {
         _loading = true;
         _error = null;
       });
-      final payload = await LocalImportService.fromJsonFile(path);
+      final payload = selection.directory
+          ? await LocalImportService.fromPackage(selection.path)
+          : await LocalImportService.fromJsonFile(selection.path);
       final outcome = await app.importFromLocalText(
         payload.text,
         name: payload.name,
@@ -392,7 +456,7 @@ class _ImportSheetState extends State<_ImportSheet>
                                   controller: _url,
                                   keyboardType: TextInputType.url,
                                   decoration: const InputDecoration(
-                                    hintText: 'https://example.com/tvbox.json 或直播源 .m3u/.txt',
+                                    hintText: 'TVBox 订阅、CMS 采集接口或直播源 .m3u/.txt',
                                     prefixIcon: Icon(Icons.link_rounded),
                                   ),
                                   onSubmitted: (_) => _submit(true),
@@ -445,21 +509,32 @@ class _ImportSheetState extends State<_ImportSheet>
                           spacing: 6,
                           children: [
                             TextButton.icon(
-                              onPressed: _loading
-                                  ? null
-                                  : () => _importLocal(py: false),
+                              onPressed: _loading ? null : () => _importLocal(),
                               icon: const Icon(
                                 Icons.file_open_outlined,
                                 size: 17,
                               ),
-                              label: const Text('导入本地 JSON'),
+                              label: Text(
+                                !kIsWeb &&
+                                        defaultTargetPlatform ==
+                                            TargetPlatform.android
+                                    ? '导入本地配置目录'
+                                    : '导入本地 JSON',
+                              ),
                             ),
                             TextButton.icon(
                               onPressed: _loading
                                   ? null
-                                  : () => _importLocal(py: true),
+                                  : () => _importLocal(script: 'PY'),
                               icon: const Icon(Icons.code_rounded, size: 17),
                               label: const Text('导入本地 PY（可多选）'),
+                            ),
+                            TextButton.icon(
+                              onPressed: _loading
+                                  ? null
+                                  : () => _importLocal(script: 'JS'),
+                              icon: const Icon(Icons.javascript, size: 18),
+                              label: const Text('导入本地 JS（可多选）'),
                             ),
                             TextButton.icon(
                               onPressed: _loading

@@ -164,103 +164,6 @@ class _ArtworkConfig {
   final String token;
 }
 
-Future<void> _openBossKeySettings(BuildContext context, AppState app) async {
-  final result = await showDialog<String>(
-    context: context,
-    builder: (_) =>
-        _BossKeyDialog(initial: normalizeBossKey(app.playerSettings.bossKey)),
-  );
-  if (result == null) return;
-  await app.setPlayerSettings(app.playerSettings.copyWith(bossKey: result));
-  final ok = await BossKeyService.instance.applyBossKey(result);
-  if (!context.mounted) return;
-  // 未设置是正常状态，不是失败。
-  if (!isBossKeySet(result)) {
-    _settingsSnack(context, '老板键已关闭（不再占用任何全局热键）');
-    return;
-  }
-  if (!ok) {
-    // 冲突时必须说清楚：用户选了却没生效，比没设置更让人困惑。
-    final detail = BossKeyService.instance.lastHotKeyError;
-    _settingsSnack(
-      context,
-      detail.isEmpty
-          ? '${bossKeyLabel(result)} 不可用（可能被其它软件占用），请换一个组合'
-          : '${bossKeyLabel(result)} 不可用：$detail',
-    );
-    return;
-  }
-  _settingsSnack(context, '老板键已设为 ${bossKeyLabel(result)}');
-}
-
-class _BossKeyDialog extends StatefulWidget {
-  const _BossKeyDialog({required this.initial});
-  final String initial;
-
-  @override
-  State<_BossKeyDialog> createState() => _BossKeyDialogState();
-}
-
-class _BossKeyDialogState extends State<_BossKeyDialog> {
-  late String _value = widget.initial;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final hint = theme.textTheme.labelSmall?.copyWith(
-      color: theme.colorScheme.onSurface.withValues(alpha: 0.60),
-      height: 1.5,
-    );
-    return AlertDialog(
-      title: const Text('老板键'),
-      content: SizedBox(
-        width: 460,
-        child: SingleChildScrollView(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '按下后自动暂停视频并把软件收进系统托盘；再按一次老板键或点托盘图标，'
-                '回到之前的播放状态与窗口形态（全屏回全屏、小窗回小窗）。',
-                style: theme.textTheme.bodySmall?.copyWith(height: 1.6),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '默认不占用任何全局热键。选择一个组合后才会生效；'
-                '若提示不可用，说明该组合已被其它软件占用，换一个即可。',
-                style: hint,
-              ),
-              const SizedBox(height: 8),
-              Text('沉浸观影模式下老板键不生效。', style: hint),
-              const SizedBox(height: 14),
-              for (final item in kBossKeyShortcuts)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  dense: true,
-                  title: Text(item.$2),
-                  trailing: _value == item.$1
-                      ? const Icon(Icons.check_circle_rounded, size: 20)
-                      : null,
-                  onTap: () => setState(() => _value = item.$1),
-                ),
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(_value),
-          child: const Text('保存'),
-        ),
-      ],
-    );
-  }
-}
-
 class _ArtworkSettingsDialog extends StatefulWidget {
   const _ArtworkSettingsDialog({
     required this.initialKey,
@@ -617,32 +520,10 @@ Future<void> _restoreBackup(BuildContext context) async {
     );
     if (path == null) return;
     final text = await FileDialogService.readText(path);
-    final data = BackupData.parse(text);
     if (!context.mounted) return;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导入设置备份？'),
-        content: const Text(
-          '会用备份内容覆盖当前的订阅档案、收藏、历史、播放设置与网盘 Cookie。\n'
-          '备份文件里的网盘凭据是明文，请只导入你信任的文件。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('覆盖导入'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true) return;
-    await app.restoreBackupData(data);
+    final result = await restoreBackupNormal(context, app, rawText: text);
     if (!context.mounted) return;
-    _settingsSnack(context, '设置备份已导入');
+    _settingsSnack(context, result.message);
   } catch (e) {
     if (context.mounted) _settingsSnack(context, '导入备份失败：$e');
   }
@@ -682,326 +563,6 @@ String _driveAccountsSubtitle(AppState app) {
 
 void _settingsSnack(BuildContext context, String message) {
   ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
-}
-
-/// 开启 / 关闭 R18 过滤：开启时设置关闭密码，关闭时必须验证该密码。
-Future<void> _toggleContentFilter(
-  BuildContext context,
-  AppState app,
-  bool enable,
-) async {
-  if (enable) {
-    if (app.contentFilter.hasPassword) {
-      await app.setContentFilter(app.contentFilter.copyWith(enabled: true));
-      return;
-    }
-    final password = await showDialog<String>(
-      context: context,
-      builder: (_) => const _SetFilterPasswordDialog(),
-    );
-    if (password == null) return;
-    await app.setContentFilter(
-      app.contentFilter.copyWith(
-        enabled: true,
-        passwordHash: hashContentFilterPassword(password),
-      ),
-    );
-    return;
-  }
-
-  // 旧配置可能已开启但没有密码：允许直接关闭，下次开启时会补设密码。
-  if (!app.contentFilter.hasPassword) {
-    await app.setContentFilter(app.contentFilter.copyWith(enabled: false));
-    return;
-  }
-  final confirmed = await showDialog<bool>(
-    context: context,
-    builder: (_) => _VerifyFilterPasswordDialog(settings: app.contentFilter),
-  );
-  if (confirmed != true) return;
-  await app.setContentFilter(app.contentFilter.copyWith(enabled: false));
-}
-
-class _SetFilterPasswordDialog extends StatefulWidget {
-  const _SetFilterPasswordDialog();
-
-  @override
-  State<_SetFilterPasswordDialog> createState() =>
-      _SetFilterPasswordDialogState();
-}
-
-class _SetFilterPasswordDialogState extends State<_SetFilterPasswordDialog> {
-  final _passwordCtrl = TextEditingController();
-  final _confirmCtrl = TextEditingController();
-  String _error = '';
-
-  @override
-  void dispose() {
-    _passwordCtrl.dispose();
-    _confirmCtrl.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final password = _passwordCtrl.text;
-    if (password.length < contentFilterPasswordMinLength) {
-      setState(() => _error = '密码至少 $contentFilterPasswordMinLength 位');
-      return;
-    }
-    if (password != _confirmCtrl.text) {
-      setState(() => _error = '两次输入的密码不一致');
-      return;
-    }
-    Navigator.of(context).pop(password);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return AlertDialog(
-      title: const Text('设置关闭密码'),
-      content: SizedBox(
-        width: 400,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'R18 过滤开启后，关闭过滤需要输入此密码。请设置一个孩子不知道的密码。',
-              style: theme.textTheme.bodySmall?.copyWith(height: 1.5),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _passwordCtrl,
-              autofocus: true,
-              obscureText: true,
-              decoration: InputDecoration(
-                labelText: '密码（至少 $contentFilterPasswordMinLength 位）',
-              ),
-              onSubmitted: (_) => _submit(),
-            ),
-            const SizedBox(height: 8),
-            TextField(
-              controller: _confirmCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: '再次输入密码'),
-              onSubmitted: (_) => _submit(),
-            ),
-            if (_error.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                  _error,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.error,
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(onPressed: _submit, child: const Text('开启过滤')),
-      ],
-    );
-  }
-}
-
-class _VerifyFilterPasswordDialog extends StatefulWidget {
-  const _VerifyFilterPasswordDialog({
-    required this.settings,
-    this.title = '关闭 R18 过滤',
-    this.message = '请输入开启过滤时设置的关闭密码。',
-    this.confirmLabel = '关闭过滤',
-  });
-  final ContentFilterSettings settings;
-  final String title;
-  final String message;
-  final String confirmLabel;
-
-  @override
-  State<_VerifyFilterPasswordDialog> createState() =>
-      _VerifyFilterPasswordDialogState();
-}
-
-class _VerifyFilterPasswordDialogState
-    extends State<_VerifyFilterPasswordDialog> {
-  final _controller = TextEditingController();
-  String _error = '';
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    if (widget.settings.verifyPassword(_controller.text)) {
-      Navigator.of(context).pop(true);
-      return;
-    }
-    setState(() => _error = '密码不正确');
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return AlertDialog(
-      title: Text(widget.title),
-      content: SizedBox(
-        width: 400,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.message,
-              style: theme.textTheme.bodySmall?.copyWith(height: 1.5),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _controller,
-              autofocus: true,
-              obscureText: true,
-              decoration: const InputDecoration(labelText: '关闭密码'),
-              onSubmitted: (_) => _submit(),
-            ),
-            if (_error.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Text(
-                  _error,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.error,
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(onPressed: _submit, child: Text(widget.confirmLabel)),
-      ],
-    );
-  }
-}
-
-Future<void> _editContentFilterKeywords(BuildContext context) async {
-  final app = AppScope.of(context);
-  // 过滤开启时，改屏蔽词等于改变过滤效果，同样需要密码。
-  if (app.contentFilter.enabled && app.contentFilter.hasPassword) {
-    final verified = await showDialog<bool>(
-      context: context,
-      builder: (_) => _VerifyFilterPasswordDialog(
-        settings: app.contentFilter,
-        title: '修改 R18 过滤规则',
-        message: '修改屏蔽关键词需要输入开启过滤时设置的密码。',
-        confirmLabel: '继续修改',
-      ),
-    );
-    if (verified != true || !context.mounted) return;
-  }
-  final result = await showDialog<List<String>>(
-    context: context,
-    builder: (_) =>
-        _ContentFilterKeywordsDialog(initial: app.contentFilter.keywords),
-  );
-  if (result == null) return;
-  await app.setContentFilter(app.contentFilter.copyWith(keywords: result));
-  if (context.mounted) {
-    _settingsSnack(
-      context,
-      result.isEmpty
-          ? '已清空屏蔽关键词（恢复默认词可重新启用）'
-          : '已保存 ${result.length} 个屏蔽关键词'
-                '${app.contentFilter.enabled ? '' : '；开启「屏蔽 R18 / 成人内容」后生效'}',
-    );
-  }
-}
-
-class _ContentFilterKeywordsDialog extends StatefulWidget {
-  const _ContentFilterKeywordsDialog({required this.initial});
-  final List<String> initial;
-
-  @override
-  State<_ContentFilterKeywordsDialog> createState() =>
-      _ContentFilterKeywordsDialogState();
-}
-
-class _ContentFilterKeywordsDialogState
-    extends State<_ContentFilterKeywordsDialog> {
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initial.join('\n'),
-  );
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return AlertDialog(
-      title: const Text('R18 屏蔽关键词'),
-      content: SizedBox(
-        width: 440,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '每行一个关键词（也可用逗号分隔），不区分大小写；命中片名、备注、类型、地区、标签或来源名称即隐藏，分类名命中也会从分类栏隐藏。',
-              style: theme.textTheme.bodySmall?.copyWith(height: 1.5),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _controller,
-              minLines: 4,
-              maxLines: 8,
-              decoration: const InputDecoration(
-                labelText: '屏蔽关键词',
-                hintText: 'R18\n18禁\n成人',
-                alignLabelWithHint: true,
-              ),
-            ),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton(
-                onPressed: () => setState(
-                  () => _controller.text = defaultContentFilterKeywords.join(
-                    '\n',
-                  ),
-                ),
-                child: const Text('恢复默认词'),
-              ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.of(
-            context,
-          ).pop(normalizeContentFilterKeywords(_controller.text.split('\n'))),
-          child: const Text('保存'),
-        ),
-      ],
-    );
-  }
 }
 
 Future<void> _editDanmakuStyle(BuildContext context) async {
@@ -1159,6 +720,7 @@ class _DanmakuStyleDialogState extends State<_DanmakuStyleDialog> {
   late double _fontSize = widget.initial.fontSize;
   late double _opacity = widget.initial.opacity;
   late double _speed = widget.initial.speed;
+  late double _partyChatSpeed = widget.initial.partyChatSpeed;
   late double _offset = widget.initial.offset;
   late final TextEditingController _blockWordCtrl = TextEditingController(
     text: widget.initial.blockWords.join('\n'),
@@ -1250,6 +812,15 @@ class _DanmakuStyleDialogState extends State<_DanmakuStyleDialog> {
                 '${_speed.round()}px/s',
               ),
               slider(
+                '一起看浮窗弹幕速度',
+                _partyChatSpeed,
+                20,
+                200,
+                18,
+                (v) => _partyChatSpeed = v,
+                '${_partyChatSpeed.round()}px/s',
+              ),
+              slider(
                 '时间偏移',
                 _offset,
                 -10,
@@ -1285,6 +856,7 @@ class _DanmakuStyleDialogState extends State<_DanmakuStyleDialog> {
               fontSize: _fontSize,
               opacity: _opacity,
               speed: _speed,
+              partyChatSpeed: _partyChatSpeed,
               offset: _offset,
               blockWords: normalizeDanmakuBlockWords(_blockWordCtrl.text),
             ),
@@ -2091,14 +1663,14 @@ Future<void> _editBufferSettings(BuildContext context, AppState app) async {
 
 /// 缓存容量上限：给固定档位，避免手填出离谱的值。
 Future<void> _pickStreamCacheSize(BuildContext context, AppState app) async {
-  const options = [256, 512, 1024, 2048, 4096, 8192];
+  final options = app.playerSettings.streamCacheOptions;
   final current = app.playerSettings.streamCacheMb;
   final picked = await showDialog<int>(
     context: context,
     builder: (ctx) => SimpleDialog(
       title: const Text('缓存容量上限'),
       children: [
-        for (final mb in options)
+        for (final (:label, value: mb) in options)
           SimpleDialogOption(
             onPressed: () => Navigator.of(ctx).pop(mb),
             child: Row(
@@ -2113,7 +1685,7 @@ Future<void> _pickStreamCacheSize(BuildContext context, AppState app) async {
                       : Theme.of(ctx).disabledColor,
                 ),
                 const SizedBox(width: 10),
-                Text(mb >= 1024 ? '${mb ~/ 1024} GB' : '$mb MB'),
+                Text(label),
               ],
             ),
           ),
@@ -2127,7 +1699,7 @@ Future<void> _pickStreamCacheSize(BuildContext context, AppState app) async {
   if (context.mounted) {
     _settingsSnack(
       context,
-      '缓存上限已设为 ${picked >= 1024 ? '${picked ~/ 1024} GB' : '$picked MB'}',
+      '缓存上限已设为 ${options.firstWhere((o) => o.value == picked).label}',
     );
   }
 }

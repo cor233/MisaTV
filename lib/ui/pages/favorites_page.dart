@@ -1,17 +1,27 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
+import '../../core/theme/app_theme.dart';
 import '../../models/user_data.dart';
 import '../../models/vod.dart';
 import '../../state/app_state.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/library_entry.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/poster_image.dart';
 import 'detail_page.dart';
 
+/// 收藏：想看的片单，支持检查更新与编辑标题 / 备注。
+///
+/// 作为「追片」页的一个分页使用时传 [embedded] = true：此时不再绘制自己的
+/// 大标题，标题层级交给外层（追片 → 历史 / 收藏）。
 class FavoritesPage extends StatefulWidget {
-  const FavoritesPage({super.key});
+  const FavoritesPage({super.key, this.embedded = false});
+
+  /// 嵌入「追片」页时隐藏本页自己的标题区。
+  final bool embedded;
 
   @override
   State<FavoritesPage> createState() => _FavoritesPageState();
@@ -21,7 +31,9 @@ class _FavoritesPageState extends State<FavoritesPage> {
   @override
   void initState() {
     super.initState();
-    // 进页时静默检查一次收藏更新（AppState 内部 30 分钟节流）。
+    // 作为「追片」分页时由 LibraryPage 在切到收藏时触发，
+    // 避免 IndexedStack 预构建本页就在后台占着详情请求。
+    if (widget.embedded) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_checkUpdates());
     });
@@ -39,10 +51,13 @@ class _FavoritesPageState extends State<FavoritesPage> {
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final theme = Theme.of(context);
-    final updateCount = app.favoriteUpdateCount;
+    final visibleFavorites = app.favorites
+        .where(app.familyAllowsFavorite)
+        .toList(growable: false);
+    final updateCount = visibleFavorites.where((f) => f.hasUpdate).length;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final narrow = constraints.maxWidth < 720;
+        final layout = PosterGridLayout(context, constraints.maxWidth);
         final maxWidth = constraints.maxWidth;
         return Center(
           child: ConstrainedBox(
@@ -52,9 +67,9 @@ class _FavoritesPageState extends State<FavoritesPage> {
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: EdgeInsets.fromLTRB(
-                      narrow ? 18 : 28,
+                      layout.padding,
                       8,
-                      narrow ? 18 : 28,
+                      layout.padding,
                       14,
                     ),
                     child: Row(
@@ -63,19 +78,26 @@ class _FavoritesPageState extends State<FavoritesPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                '我的片单',
-                                style: theme.textTheme.headlineSmall?.copyWith(
-                                  fontSize: 26,
+                              // 嵌入追片页时不画大标题，避免与外层层级重复。
+                              if (!widget.embedded) ...[
+                                Text(
+                                  '我的片单',
+                                  style: theme.textTheme.headlineSmall
+                                      ?.copyWith(fontSize: 26),
                                 ),
-                              ),
-                              const SizedBox(height: 3),
+                                const SizedBox(height: 3),
+                              ],
                               Text(
-                                '收藏 ${app.favorites.length} 部'
-                                '${updateCount > 0 ? ' · $updateCount 部有更新' : ''}',
+                                updateCount > 0
+                                    ? '$updateCount 部有更新'
+                                    : widget.embedded
+                                    ? ''
+                                    : '收藏 ${visibleFavorites.length} 部',
                                 style: theme.textTheme.bodySmall?.copyWith(
                                   color: updateCount > 0
-                                      ? theme.colorScheme.primary
+                                      ? AppTheme.accentForeground(
+                                          theme.colorScheme,
+                                        )
                                       : theme.colorScheme.onSurface.withValues(
                                           alpha: 0.5,
                                         ),
@@ -103,7 +125,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
                     ),
                   ),
                 ),
-                ..._favoritesSlivers(context, app, narrow),
+                ..._favoritesSlivers(context, app, layout, visibleFavorites),
                 const SliverToBoxAdapter(child: SizedBox(height: 30)),
               ],
             ),
@@ -116,9 +138,10 @@ class _FavoritesPageState extends State<FavoritesPage> {
   List<Widget> _favoritesSlivers(
     BuildContext context,
     AppState app,
-    bool narrow,
+    PosterGridLayout layout,
+    List<FavoriteItem> items,
   ) {
-    if (app.favorites.isEmpty) {
+    if (items.isEmpty) {
       return [
         const SliverFillRemaining(
           hasScrollBody: false,
@@ -130,58 +153,100 @@ class _FavoritesPageState extends State<FavoritesPage> {
         ),
       ];
     }
-    return [
-      SliverPadding(
-        padding: EdgeInsets.fromLTRB(narrow ? 18 : 28, 0, narrow ? 18 : 28, 12),
-        sliver: SliverGrid(
-          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: 188,
-            mainAxisExtent: 292,
-            crossAxisSpacing: 14,
-            mainAxisSpacing: 18,
-          ),
-          delegate: SliverChildBuilderDelegate((context, index) {
-            final item = app.favorites[index];
-            return PosterCard(
+    Widget tile(BuildContext context, int index) {
+      final item = items[index];
+      final key = ValueKey((app.activeMemberKey, item.key));
+      final vod = VodItem(
+        id: item.vodId,
+        name: item.displayTitle,
+        pic: item.pic,
+        remarks: item.hasUpdate && item.updateNote.isNotEmpty
+            ? item.updateNote
+            : (item.note.isNotEmpty ? item.note : item.remarks),
+        year: item.year,
+        type: item.type,
+        sourceKey: item.sourceKey,
+        sourceName: item.sourceName,
+      );
+      void open() {
+        // 先导航再清「有更新」标记：一次落盘不值得挡住进详情页。
+        unawaited(app.markFavoriteSeen(item.key));
+        if (app.isDoubanSourceKey(item.sourceKey)) {
+          app.requestSearch(item.name);
+          return;
+        }
+        Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => DetailPage(
               item: VodItem(
                 id: item.vodId,
-                name: item.displayTitle,
+                name: item.name,
                 pic: item.pic,
-                remarks: item.hasUpdate && item.updateNote.isNotEmpty
-                    ? item.updateNote
-                    : (item.note.isNotEmpty ? item.note : item.remarks),
-                year: item.year,
-                type: item.type,
+                remarks: item.remarks,
                 sourceKey: item.sourceKey,
-                sourceName: item.sourceName,
               ),
-              badge: item.hasUpdate ? '有更新' : '',
-              onSecondaryLongPress: () => app.requestSearch(item.name),
-              onTap: () async {
-                await app.markFavoriteSeen(item.key);
-                if (!context.mounted) return;
-                if (app.isDoubanSourceKey(item.sourceKey)) {
-                  app.requestSearch(item.name);
-                  return;
-                }
-                Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => DetailPage(
-                      item: VodItem(
-                        id: item.vodId,
-                        name: item.name,
-                        pic: item.pic,
-                        remarks: item.remarks,
-                        sourceKey: item.sourceKey,
-                      ),
-                    ),
-                  ),
-                );
-              },
-              onLongPress: () => _favActions(context, item),
-            );
-          }, childCount: app.favorites.length),
-        ),
+            ),
+          ),
+        );
+      }
+
+      void actions() => _favActions(context, item);
+      void search() => app.requestSearch(item.name);
+      if (useCompactLibrary) {
+        return LibraryEntryCard(
+          key: key,
+          title: vod.name,
+          poster: PosterImage(
+            name: item.name,
+            year: vod.year,
+            sources: [(vod.cleanPic, vod.picHeaders)],
+            cacheWidth: 200,
+            placeholder: ColoredBox(
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+              child: const Center(child: Icon(Icons.movie_outlined)),
+            ),
+          ),
+          subtitle: [
+            vod.year,
+            vod.type,
+            vod.sourceName,
+          ].where((s) => s.isNotEmpty).join(' · '),
+          status: [
+            if (item.hasUpdate) '有更新',
+            if (vod.remarks.isNotEmpty) vod.remarks,
+          ].join(' · '),
+          hasUpdate: item.hasUpdate,
+          action: IconButton(
+            tooltip: '管理收藏',
+            icon: const Icon(Icons.more_horiz_rounded, size: 20),
+            onPressed: actions,
+          ),
+          onTap: open,
+          onLongPress: actions,
+          onSecondaryLongPress: search,
+        );
+      }
+      return PosterCard(
+        key: key,
+        captionHeight: layout.captionHeight,
+        item: vod,
+        badge: item.hasUpdate ? '有更新' : '',
+        onSecondaryLongPress: search,
+        onTap: open,
+        onLongPress: actions,
+      );
+    }
+
+    return [
+      SliverPadding(
+        padding: EdgeInsets.fromLTRB(layout.padding, 0, layout.padding, 12),
+        sliver: useCompactLibrary
+            ? LibraryEntryGrid(itemCount: items.length, itemBuilder: tile)
+            : SliverGrid.builder(
+                gridDelegate: layout.delegate,
+                itemCount: items.length,
+                itemBuilder: tile,
+              ),
       ),
     ];
   }
@@ -230,6 +295,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('编辑收藏'),
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -257,7 +323,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
         ],
       ),
     );
-    if (saved == true) {
+    if (saved == true && context.mounted) {
       await app.updateFavorite(
         item.key,
         title: title.text.trim(),

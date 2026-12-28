@@ -57,6 +57,7 @@ class AppLog {
         '系统: ${Platform.operatingSystem} ${Platform.operatingSystemVersion}',
       );
       i('app', 'Dart: ${Platform.version.split(' ').first}');
+      if (Platform.isAndroid) unawaited(_logPreviousAndroidExit());
     } catch (e) {
       _initialized = false;
       debugPrint('[AppLog] 初始化失败: $e');
@@ -117,39 +118,77 @@ class AppLog {
     'com.kniephos.kniephos/sleep_inhibitor',
   );
 
+  static Future<void> _logPreviousAndroidExit() async {
+    try {
+      final data = await _androidChannel.invokeMapMethod<String, dynamic>(
+        'previousProcessExit',
+      );
+      if (data == null) return;
+      final time = DateTime.fromMillisecondsSinceEpoch(data['time'] as int);
+      i(
+        'android-exit',
+        '最近一次系统退出记录 time=$time reason=${data['reason']} status=${data['status']}',
+      );
+      await flush();
+    } catch (_) {
+      // 系统不提供退出历史时，不能影响应用启动。
+    }
+  }
+
+  /// 最新的一份日志文件（先看当前正在写的，没有再按修改时间找）。
+  static File? _latestLogFile() {
+    final cur = currentFile;
+    if (cur.isNotEmpty) {
+      final f = File(cur);
+      if (f.existsSync()) return f;
+    }
+    final dir = _dir;
+    if (dir == null || !dir.existsSync()) return null;
+    final logs =
+        dir
+            .listSync()
+            .whereType<File>()
+            .where((f) => f.path.endsWith('.log'))
+            .toList()
+          ..sort(
+            (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()),
+          );
+    return logs.isEmpty ? null : logs.first;
+  }
+
+  static String _stamp() {
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${now.year}-${two(now.month)}-${two(now.day)}_'
+        '${two(now.hour)}${two(now.minute)}${two(now.second)}';
+  }
+
   /// Android 端一键导出最新日志文件到公共「下载/MisaTV」目录；
   /// 非 Android 平台返回 null（调用方继续走 openDirectory）。
   static Future<String?> exportLatestLog() async {
     if (!Platform.isAndroid) return null;
     await flush();
-    File? target;
-    final cur = currentFile;
-    if (cur.isNotEmpty) {
-      final f = File(cur);
-      if (f.existsSync()) target = f;
-    }
-    if (target == null && _dir != null && _dir!.existsSync()) {
-      final logs =
-          _dir!
-              .listSync()
-              .whereType<File>()
-              .where((f) => f.path.endsWith('.log'))
-              .toList()
-            ..sort(
-              (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()),
-            );
-      if (logs.isNotEmpty) target = logs.first;
-    }
+    final target = _latestLogFile();
     if (target == null) return '';
-    final now = DateTime.now();
-    String two(int n) => n.toString().padLeft(2, '0');
-    final stamp =
-        '${now.year}-${two(now.month)}-${two(now.day)}_${two(now.hour)}${two(now.minute)}${two(now.second)}';
-    final name = 'misatv-$stamp.log';
     return _androidChannel.invokeMethod<String>('exportLogFile', {
       'path': target.path,
-      'name': name,
+      'name': 'misatv-${_stamp()}.log',
     });
+  }
+
+  /// Android 端把最新日志交给系统分享面板，由用户自己选用哪个应用发出去。
+  ///
+  /// 非 Android 平台返回 null；没有日志文件时返回 false（调用方提示用户）。
+  static Future<bool?> shareLatestLog() async {
+    if (!Platform.isAndroid) return null;
+    await flush();
+    final target = _latestLogFile();
+    if (target == null) return false;
+    await _androidChannel.invokeMethod<bool>('shareLogFile', {
+      'path': target.path,
+      'name': 'misatv-${_stamp()}.log',
+    });
+    return true;
   }
 
   static void _write(

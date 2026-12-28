@@ -3,6 +3,11 @@ import 'dart:io';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 
+import 'local_import_service.dart';
+
+/// 本地订阅入口的选择结果。安卓选择配置所在目录，桌面选择单个 JSON/TXT。
+typedef LocalJsonSelection = ({String path, bool directory});
+
 /// 本地文件/目录选择与保存。桌面端走系统对话框；Web 版在 `*_web.dart` 里统一拒绝。
 class FileDialogService {
   const FileDialogService._();
@@ -16,11 +21,17 @@ class FileDialogService {
     'com.kniephos.kniephos/sleep_inhibitor',
   );
 
+  /// 安卓 SAF 目录导入：原生递归复制到应用私有目录，不依赖存储权限。
+  static const _importChannel = MethodChannel(
+    'com.kniephos.kniephos/file_import',
+  );
+
   static const jsonType = XTypeGroup(
     label: 'JSON / TVBox 订阅',
     extensions: ['json', 'txt'],
   );
   static const pyType = XTypeGroup(label: 'Python 蜘蛛', extensions: ['py']);
+  static const jsType = XTypeGroup(label: 'JavaScript 蜘蛛', extensions: ['js']);
   static const backupType = XTypeGroup(
     label: 'MisaTV / Win-Box 备份',
     extensions: ['json'],
@@ -61,9 +72,31 @@ class FileDialogService {
     return files.map((file) => file.path).toList();
   }
 
+  /// 选择本地订阅配置。
+  ///
+  /// 安卓只复制单个 JSON 会丢掉同目录 JAR/JS/PY 等相对资源，因此改为选择配置
+  /// 所在目录并由 SAF 完整复制；桌面仍保持单文件选择。
+  static Future<LocalJsonSelection?> pickJsonConfig() async {
+    if (Platform.isAndroid) {
+      final path = await pickDirectory(confirmButtonText: '选择配置所在文件夹');
+      return path == null ? null : (path: path, directory: true);
+    }
+    final path = await pickFile(types: [jsonType]);
+    return path == null ? null : (path: path, directory: false);
+  }
+
   /// 选择目录，返回绝对路径；取消返回 null。
-  static Future<String?> pickDirectory({String confirmButtonText = '选择文件夹'}) =>
-      getDirectoryPath(confirmButtonText: confirmButtonText);
+  static Future<String?> pickDirectory({
+    String confirmButtonText = '选择文件夹',
+  }) async {
+    if (!Platform.isAndroid) {
+      return getDirectoryPath(confirmButtonText: confirmButtonText);
+    }
+    final root = await LocalImportService.managedPackageRoot();
+    return _importChannel.invokeMethod<String>('pickDirectory', {
+      'parentPath': root.path,
+    });
+  }
 
   /// 读取文本文件（备份导入等）。
   static Future<String> readText(String path) => File(path).readAsString();

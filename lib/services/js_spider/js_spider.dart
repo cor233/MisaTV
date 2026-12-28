@@ -8,6 +8,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../core/logging/app_log.dart';
 import '../../core/net/url_utils.dart';
 import '../../core/utils/file_url.dart';
 import '../../models/site_config.dart';
@@ -15,8 +16,28 @@ import '../../models/vod.dart';
 import '../movie_parser.dart';
 import '../play_result_parser.dart';
 import '../drive/drive_ext.dart';
+import 'js_android_curl_runtime.dart';
 import 'js_spider_worker.dart';
 import 'js_asset_key.dart';
+import 'node_cat_vod.dart';
+
+/// 部分豆瓣源把个人收藏置顶。首页推荐为空时优先加载公开分类，
+/// 不改变菜单顺序，也不向未声明这些分类的站点发送额外请求。
+Iterable<String> jsHomeFallbackIds(
+  SourceBean site,
+  List<SortClass> classes,
+) sync* {
+  if (classes.isEmpty) return;
+  if (site.isDouban && classes.first.id == 'interests') {
+    for (final id in ['hot_gaia', 'tv_hot']) {
+      if (classes.any((category) => category.id == id)) {
+        yield id;
+        break;
+      }
+    }
+  }
+  yield classes.first.id;
+}
 
 /// TVBox JS 蜘蛛（type=3，api 以 .js 结尾）的宿主。
 ///
@@ -29,6 +50,20 @@ class JsSpiderService {
 
   /// 注入 `local` 的种子键（如 UC TV Token 的 `Wex_ucpan_token`）。
   final Map<String, String> Function()? localSeed;
+
+  // ADR 003 阶段 1：worker spawn 的可选 curl 通道参数。
+  // 本阶段仅打通透传，默认全为 null。Windows/macOS/Linux 路径与历史一致；
+  // 未注入的 Android 改为先探测 /system/bin/curl，缺失即 curl_unavailable
+  // （不再尝试 /usr/bin/curl），对 JS 仍是 status=0/ok:false，契约不变。
+  // 阶段 2 在 `_ensureWorker` spawn 前解析并赋值：
+  //   jsCurlExe  ← MethodChannel(com.kniephos.kniephos/node)#nativeLibraryDir
+  //                拼 <dir>/libcurl.so 并 existsSync 校验；
+  //   jsCaBundle ← 释放 assets/curl_runtime/cacert.pem 后的绝对路径（可选）；
+  //   jsTempDir  ← getTemporaryDirectory()/kniephos_js 专用可写目录。
+  // 详见 ADR 003 §8.2-2-3 / §9.2。
+  String? jsCurlExe;
+  String? jsCaBundle;
+  String? jsTempDir;
 
   final Map<String, _CachedScript> _scripts = {};
   final Map<String, String> _libs = {};
@@ -78,30 +113,37 @@ class JsSpiderService {
     var items = MovieParser.toItems(body.movie, site.key);
     final classes = body.classes;
     if (items.isEmpty) {
-      final vodText = await _invoke(site, 'homeVod', const []);
-      if (vodText.trim().isNotEmpty) {
-        final vodBody = MovieParser.parseJson(vodText);
-        final vodItems = MovieParser.toItems(vodBody.movie, site.key);
-        if (vodItems.isNotEmpty) {
-          items = vodItems;
-        }
-      }
-    }
-    if (items.isEmpty && classes.isNotEmpty) {
+      // homeVod 只是兜底动作：真实猫源 bundle 大量不注册这个子路由（404），
+      // 抛错会把整个首页加载拖垮，这里按「没有推荐内容」处理。
       try {
-        final fallback = await category(site, classes.first.id, '1', const {});
-        if (fallback.items.isNotEmpty) {
-          return CmsResult(
-            classes: classes,
-            items: fallback.items,
-            page: fallback.page,
-            pagecount: fallback.pagecount == 0 ? 1 : fallback.pagecount,
-            total: fallback.total == 0 ? fallback.items.length : fallback.total,
-            homeFallback: true,
-          );
+        final vodText = await _invoke(site, 'homeVod', const []);
+        if (vodText.trim().isNotEmpty) {
+          final vodBody = MovieParser.parseJson(vodText);
+          items = MovieParser.toItems(vodBody.movie, site.key);
         }
       } catch (_) {
-        // 回退失败不影响分类浏览
+        // 可选接口返回非 JSON 时也应继续尝试分类。
+      }
+    }
+    if (items.isEmpty) {
+      for (final id in jsHomeFallbackIds(site, classes)) {
+        try {
+          final fallback = await category(site, id, '1', const {});
+          if (fallback.items.isNotEmpty) {
+            return CmsResult(
+              classes: classes,
+              items: fallback.items,
+              page: fallback.page,
+              pagecount: fallback.pagecount == 0 ? 1 : fallback.pagecount,
+              total: fallback.total == 0
+                  ? fallback.items.length
+                  : fallback.total,
+              homeFallback: true,
+            );
+          }
+        } catch (_) {
+          // 回退失败不影响分类浏览
+        }
       }
     }
     return CmsResult(
@@ -170,6 +212,32 @@ class JsSpiderService {
     return text;
   }
 
+  /// 调用蜘蛛的 `action`（TVBox 配置中心 / 扫码登录入口），返回原始 JSON。
+  Future<String> action(SourceBean site, String action) =>
+      _invoke(site, 'action', [action]);
+
+  /// 猫源 bundle 的直连地址（`http://127.0.0.1:<当前端口><路径>`）。
+  ///
+  /// bundle 自带页面里的接口用的是**根绝对路径**（如 `/website/...`），经本机
+  /// 中继的 `/nodecat/<id>/…` 前缀打开会全部 404，所以必须直连 bundle 自己。
+  /// 进程没起来时顺手拉起（只用本地脚本缓存，不联网）；拿不到端口返回 null。
+  Future<String?> catDirectUrl(SourceBean site, String path) async {
+    final uri = Uri.tryParse(site.api);
+    if (uri == null || uri.scheme != 'nodecat' || uri.host.isEmpty) {
+      return null;
+    }
+    final port = await NodeCatVodService.shared.ensurePort(uri.host);
+    if (port <= 0) return null;
+    return 'http://127.0.0.1:$port$path';
+  }
+
+  /// 重启指定猫源的 Node 进程（配置页写盘后调用）。
+  ///
+  /// bundle 可能把 `default.db.json` 缓存在内存里；不重启的话刚在 `/website` 登录的
+  /// 网盘，猫源自己的播放链路仍按旧配置走。下次调用会重新拉起进程并读到新配置。
+  Future<void> restartCat(String catId) =>
+      NodeCatVodService.shared.restart(catId);
+
   void _throwIfError(String text) {
     final t = text.trim();
     if (!t.startsWith('{')) return;
@@ -206,6 +274,19 @@ class JsSpiderService {
     final receive = ReceivePort();
     try {
       await _loadLibs();
+      // ADR 003 §8.2/§9.1：Android 上在 spawn 前一次性解析内置 curl
+      // （nativeLibraryDir/libcurl.so + 释放 CA + 专用 temp 目录）。
+      // 失败时 ensureAndroidCurlRuntime 已记录日志并返回 null，三字段保持
+      // null，worker 沿用阶段 1 的系统 curl 探测 / curl_unavailable 回退。
+      if (Platform.isAndroid && jsCurlExe == null) {
+        final runtime = await ensureAndroidCurlRuntime();
+        if (runtime != null) {
+          jsCurlExe = runtime.curlExe;
+          jsCaBundle = runtime.caBundle;
+          jsTempDir = runtime.tempDir;
+        }
+      }
+      _attachCurlLogPort(handle);
       final support = await getApplicationSupportDirectory();
       // 每个执行器使用独立的 local 存储文件，避免多个 isolate 同时写同一份
       // 脚本本地状态；slot 0 沿用旧的 js_local.json，保证默认单执行器升级不丢状态。
@@ -227,7 +308,21 @@ class JsSpiderService {
       });
       handle.isolate = await Isolate.spawn(
         jsSpiderWorkerMain,
-        {'ready': receive.sendPort, 'libs': _libs, 'storage': storage},
+        {
+          'ready': receive.sendPort,
+          'libs': _libs,
+          'storage': storage,
+          // ADR 003 §9.2：阶段 2 由本宿主在 Android 上解析内置运行时后注入；
+          // 未赋值时为 null，worker 经 JsCurlLocator 解析：Windows curl.exe、
+          // macOS/Linux /usr/bin/curl、Android 探测 /system/bin/curl，缺失则
+          // 返回 curl_unavailable。
+          'curlExe': jsCurlExe,
+          'caBundle': jsCaBundle,
+          'tempDir': jsTempDir,
+          // worker→host 结构化 curl 诊断（jsCurlLog），与 ready 端口分离，
+          // 长期有效；ready 端口在启动完成后立即关闭。
+          'logPort': handle.logPort!.sendPort,
+        },
         onError: receive.sendPort,
         onExit: receive.sendPort,
         errorsAreFatal: false,
@@ -286,7 +381,32 @@ class JsSpiderService {
     handle.readySites.clear();
     final isolate = handle.isolate;
     handle.isolate = null;
+    // 刻意保留 handle.logPort：新 isolate spawn 时复用同一 SendPort/ReceivePort。
     _stopIsolate(isolate);
+  }
+
+  /// 为 worker 句柄挂载长期 curl 诊断端口（ADR 003 §9.2）。
+  ///
+  /// worker 经该端口发送 `{op: 'jsCurlLog', level, event, kind, status, ...}`，
+  /// 主 isolate 统一转入 [AppLog]（tag `js-curl`）落盘；端口随 handle 存活，
+  /// 仅在 [_disposeWorkers] 时关闭，避免与启动后即关闭的 ready 端口混用。
+  void _attachCurlLogPort(_JsWorkerHandle handle) {
+    if (handle.logPort != null) return;
+    final port = ReceivePort();
+    port.listen((message) {
+      if (message is! Map || message['op'] != 'jsCurlLog') return;
+      final text = message['message']?.toString() ?? '';
+      if (text.isEmpty) return;
+      final level = message['level']?.toString() ?? 'w';
+      if (level == 'i') {
+        AppLog.i('js-curl', text);
+      } else if (level == 'e') {
+        AppLog.e('js-curl', text);
+      } else {
+        AppLog.w('js-curl', text);
+      }
+    });
+    handle.logPort = port;
   }
 
   /// 挂断一个执行器 isolate。
@@ -314,12 +434,18 @@ class JsSpiderService {
       _stopIsolate(handle.isolate);
       handle.port = null;
       handle.isolate = null;
+      handle.logPort?.close();
+      handle.logPort = null;
       handle.readySites.clear();
     }
     _workers.clear();
   }
 
-  Future<void> dispose() async => _disposeWorkers();
+  Future<void> dispose() async {
+    _disposeWorkers();
+    // 猫源是独立 Node 进程，退出时必须一并结束，否则 Job Object 之外还会残留。
+    await NodeCatVodService.shared.dispose();
+  }
 
   Future<_CachedScript> _scriptFor(SourceBean site) async {
     final cached = _scripts[site.api];
@@ -458,6 +584,9 @@ class JsSpiderService {
     List<dynamic> args, {
     bool retry = true,
   }) async {
+    if (site.api.startsWith('nodecat://')) {
+      return NodeCatVodService.shared.invoke(site, action, args);
+    }
     final slot = _slotIndex(site.key);
     final handle = await _ensureWorker(slot);
     final port = handle.port;
@@ -523,4 +652,8 @@ class _JsWorkerHandle {
   SendPort? port;
   Future<void>? starting;
   final Set<String> readySites = {};
+
+  /// 该 worker 生命周期内长期存在的 curl 诊断端口（ADR 003 §9.2），
+  /// worker 重启时复用，dispose 时才关闭。
+  ReceivePort? logPort;
 }

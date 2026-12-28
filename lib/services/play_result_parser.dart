@@ -1,7 +1,10 @@
 import 'dart:convert';
 
+import '../core/net/url_utils.dart';
 import '../core/utils/text_utils.dart';
 import '../models/vod.dart';
+import '../models/subtitle_sidecar.dart';
+import 'play_page_unwrap.dart' show looksLikeImageMediaUrl;
 
 /// 把 JS/PY 蜘蛛 `playerContent` / `play` 的返回（JSON 文本或裸地址）
 /// 归一化为 [PlayResult]（对齐 TVBox 安卓契约）。
@@ -14,7 +17,7 @@ PlayResult normalizeSpiderPlay(String text, String flag) {
   if (decoded == null) {
     if (isLikelyVideoPage(t)) {
       return PlayResult(
-        url: splitUrlHeadersClean(t),
+        url: normalizeHostUrl(splitUrlHeadersClean(t)),
         parse: 1,
         flag: flag,
         message: '该线路是网页播放页，正在尝试解析',
@@ -31,11 +34,15 @@ PlayResult normalizeSpiderPlay(String text, String flag) {
     );
   }
   if (decoded is List) {
+    if (decoded.any((item) => item is Map) ||
+        decoded.any((item) => item is String && isPlayableMediaUrl(item))) {
+      return normalizeSpiderPlay(jsonEncode({'url': decoded}), flag);
+    }
     for (final item in decoded) {
       final url = item.toString().trim();
       if (isLikelyVideoPage(url)) {
         return PlayResult(
-          url: splitUrlHeadersClean(url),
+          url: normalizeHostUrl(splitUrlHeadersClean(url)),
           parse: 1,
           flag: flag,
           message: '该线路是网页播放页，正在尝试解析',
@@ -48,7 +55,7 @@ PlayResult normalizeSpiderPlay(String text, String flag) {
   if (decoded is! Map) {
     if (decoded is String && isLikelyVideoPage(decoded)) {
       return PlayResult(
-        url: splitUrlHeadersClean(decoded),
+        url: normalizeHostUrl(splitUrlHeadersClean(decoded)),
         parse: 1,
         flag: flag,
         message: '该线路是网页播放页，正在尝试解析',
@@ -68,9 +75,63 @@ PlayResult normalizeSpiderPlay(String text, String flag) {
 
   final rawUrl = map['url'];
   if (rawUrl is List) {
+    // TVBox 的多清晰度常用 [名称, 地址, 名称, 地址]，请求头在外层。
+    final choices = <String, PlayResult>{};
+    var pendingLabel = '';
     for (final item in rawUrl) {
-      final candidate = item.toString().trim();
-      if (isPlayableMediaUrl(candidate)) return directPlay(candidate, flag);
+      final candidate =
+          (item is Map ? item['url'] : item)?.toString().trim() ?? '';
+      if (!isPlayableMediaUrl(candidate)) {
+        pendingLabel = item is String ? _variantName(candidate) : '';
+        continue;
+      }
+      final label = item is Map
+          ? _variantName(
+              item['resolutionName'] ??
+                  item['name'] ??
+                  item['quality'] ??
+                  item['label'] ??
+                  pendingLabel,
+            )
+          : pendingLabel;
+      pendingLabel = '';
+      final result = _normalizeAddress(candidate, flag, 0, msg, {
+        ...map,
+        if (item is Map)
+          'header':
+              item['header'] ??
+              item['headers'] ??
+              map['header'] ??
+              map['headers'],
+      });
+      if (!result.playable ||
+          result.parse != 0 ||
+          looksLikeImageMediaUrl(result.url)) {
+        continue;
+      }
+      choices.putIfAbsent(
+        result.url,
+        () => PlayResult(
+          url: result.url,
+          flag: flag,
+          headers: result.headers,
+          message: result.message,
+          qualityLabel: label,
+          sidecars: result.sidecars,
+        ),
+      );
+    }
+    if (choices.isNotEmpty) {
+      final first = choices.values.first;
+      return PlayResult(
+        url: first.url,
+        flag: first.flag,
+        headers: first.headers,
+        message: first.message,
+        qualityLabel: first.qualityLabel,
+        sidecars: first.sidecars,
+        alternatives: choices.values.skip(1).toList(growable: false),
+      );
     }
     return PlayResult(
       url: '',
@@ -78,7 +139,22 @@ PlayResult normalizeSpiderPlay(String text, String flag) {
       message: msg.isEmpty ? '蜘蛛没有返回可播放地址' : msg,
     );
   }
-  var url = (rawUrl ?? '').toString().trim();
+  return _normalizeAddress(
+    (rawUrl ?? '').toString().trim(),
+    flag,
+    parse,
+    msg,
+    map,
+  );
+}
+
+PlayResult _normalizeAddress(
+  String url,
+  String flag,
+  int parse,
+  String msg,
+  Map<String, dynamic> map,
+) {
   if (url.isEmpty) {
     return PlayResult(
       url: '',
@@ -133,14 +209,14 @@ PlayResult normalizeSpiderPlay(String text, String flag) {
     // headers 必须一并保留：网页嗅探会用它带源内 UA / Referer，丢了就容易被
     // PandaLive 这类站点判定为桌面访客/验证页。
     return PlayResult(
-      url: splitUrlHeadersClean(url),
+      url: normalizeHostUrl(splitUrlHeadersClean(url)),
       parse: parse,
       flag: flag,
       headers: headers,
       message: msg.isEmpty ? '该资源需要 VIP/第三方解析（$parse）' : msg,
     );
   }
-  final clean = splitUrlHeadersClean(url);
+  final clean = normalizeHostUrl(splitUrlHeadersClean(url));
   if (isLikelyVideoPage(clean)) {
     // 网页播放页（腾讯/爱奇艺/优酷…）即使蜘蛛写了 parse=0 也不能直连播放器，
     // 改走解析接口 / 网页嗅探。
@@ -163,13 +239,26 @@ PlayResult normalizeSpiderPlay(String text, String flag) {
       message: msg.isNotEmpty ? msg : '蜘蛛返回的地址不是可播放直链（可能是选集参数或占位视频）',
     );
   }
-  return PlayResult(url: clean, flag: flag, headers: headers, message: msg);
+  return PlayResult(
+    url: clean,
+    flag: flag,
+    headers: headers,
+    message: msg,
+    sidecars: SubtitleSidecar.fromSpider(map),
+    qualityLabel: _variantName(map['resolutionName'] ?? map['quality']),
+  );
+}
+
+String _variantName(Object? value) {
+  final name = value?.toString().trim() ?? '';
+  if (name.length > 30 || RegExp(r'[/?=&:\x00-\x1f]').hasMatch(name)) return '';
+  return name;
 }
 
 PlayResult directPlay(String raw, String flag) {
   final headers = splitUrlHeaders(raw);
   return PlayResult(
-    url: splitUrlHeadersClean(raw),
+    url: normalizeHostUrl(splitUrlHeadersClean(raw)),
     flag: flag,
     headers: headers,
   );

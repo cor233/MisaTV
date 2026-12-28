@@ -1,7 +1,7 @@
 name: kniephos
 description: "MisaTV — 轻量、本地优先的 TVBox 客户端（Flutter 重构）"
 publish_to: 'none'
-version: 1.4.0+15
+version: 1.7.3+22
 
 environment:
   sdk: ^3.13.7
@@ -28,6 +28,7 @@ dependencies:
   path_provider: ^2.1.6
   flutter_js: ^0.8.7
   crypto: ^3.0.8
+  collection: ^1.19.1
   path: ^1.9.1
   archive: ^4.0.7
 
@@ -41,16 +42,20 @@ dependencies:
   xpath_selector_html_parser: ^3.0.1
   json_path: ^0.9.0
   html: ^0.15.7
-  tray_manager: ^0.8.2
-  hotkey_manager: ^0.3.0
+  tray_manager: '>=0.8.2 <0.10.0'
+  hotkey_manager: '>=0.3.0 <0.5.0'
   desktop_multi_window: ^0.3.1
   ffi: ^2.2.0
 
+  cupertino_ui: ^1.1.8
+  material_ui: ^1.13.0
+  qr_flutter: ^4.1.0
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
 
+  video_player_platform_interface: ^6.9.0
 flutter:
   uses-material-design: true
   fonts:
@@ -66,9 +71,15 @@ flutter:
           weight: 700
   assets:
     - assets/images/
+    - assets/tv_assist/
+    - assets/images/ai/
     - assets/js_lib/
+    - assets/node_runner/
+    - assets/node_runtime/
     - assets/python_runner/
     - assets/python_runner/base/
     - assets/jvm/
     - assets/jvm/shell-real/
     - assets/aria2/
+    # ADR 003：安卓 JS 蜘蛛的 cacert.pem / 许可证 / manifest（构建期生成，目录常驻）。
+    - assets/curl_runtime/

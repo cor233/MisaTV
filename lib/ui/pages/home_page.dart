@@ -1,22 +1,39 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
+import '../../core/theme/app_theme.dart';
+import '../../models/user_data.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../../services/home_cache.dart';
+import '../../services/jar_spider/spider_failure.dart';
 import '../../services/quotes/movie_quotes.dart';
 import '../../state/app_state.dart';
+import '../detail_opener.dart';
 import '../pages/detail_page.dart';
+import 'discovery_navigation.dart';
+import '../spider_action_opener.dart';
 import '../widgets/drive_config_sheet.dart';
+import '../widgets/drive_share_push.dart';
 import '../widgets/empty_state.dart';
-import '../widgets/glass.dart';
+import '../widgets/family_profiles/family_profiles.dart';
+import '../widgets/source_web_fallback.dart';
 import '../widgets/import_sheet.dart';
 import '../widgets/mouse_drag_scroll.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/poster_image.dart';
 import '../widgets/source_picker.dart';
+
+// TV 版使用独立的 ImmersiveHomePage。
+bool get _compactHome =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.android);
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -25,8 +42,16 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
+typedef _HomeScope = ({
+  String? profile,
+  String? site,
+  String member,
+  String keywords,
+  FamilyAllowanceBook? allowances,
+});
+
 class _HomePageState extends State<HomePage> {
-  String? _loadedSiteKey;
+  _HomeScope? _loadedSiteKey;
   CmsResult? _data;
   final List<VodItem> _items = [];
   String? _tid;
@@ -46,12 +71,28 @@ class _HomePageState extends State<HomePage> {
   /// 分类浏览方式：true = 瀑布（滑到底自动加载），false = 换页。
   bool _waterfall = false;
 
-  /// 本次加载因内容过滤隐藏的条数（用于页头提示）。
-  int _hidden = 0;
+  int _keywordHidden = 0;
+  int _profileHidden = 0;
+  int get _hidden => _keywordHidden + _profileHidden;
+
+  String get _hiddenMessage => [
+    if (_keywordHidden > 0) '本页 $_keywordHidden 条内容命中了屏蔽词，可在「功能 → 内容过滤」中调整。',
+    if (_profileHidden > 0)
+      '$_profileHidden 条内容缺少可信分级，当前档案暂不可见。请家长在「设置 → 家庭档案」中查看分级与许可。',
+  ].join('\n');
 
   /// 加载超过几秒后显示「首次转换 / 解包」提示，避免只看到骨架屏。
   Timer? _slowTimer;
   bool _slowLoading = false;
+
+  /// 已用缓存内容渲染首页、后台刷新还没回来。
+  ///
+  /// 这时不再显示骨架屏（已有内容可看），只在网格上方挂一条「正在更新」。
+  bool _revalidating = false;
+  bool _cachedOnly = false;
+
+  /// 配置源（云盘配置 / 配置中心）拉不到原生首页时，回落到宿主自建的网盘面板。
+  bool _driveConfigFallback = false;
 
   /// 站点 / 分类切换后，旧请求的结果直接丢弃。
   int _loadSeq = 0;
@@ -61,6 +102,24 @@ class _HomePageState extends State<HomePage> {
 
   /// 分类条的位置：换页后不要滚回应用大标题，而是停在这里。
   final _categoryBarKey = GlobalKey();
+  final _searchFocus = FocusNode();
+  bool _searchExpanded = false;
+
+  void _focusSearch() {
+    if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    setState(() => _searchExpanded = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _searchExpanded && TickerMode.valuesOf(context).enabled) {
+        _searchFocus.requestFocus();
+      }
+    });
+  }
+
+  void _dismissSearch() {
+    _searchFocus.unfocus();
+    setState(() => _searchExpanded = false);
+  }
+
   bool _showBackToTop = false;
 
   static const _backToTopOffset = 520.0;
@@ -72,6 +131,7 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     _scrollController.addListener(_onScroll);
+    _searchFocus.addListener(_onSearchFocus);
   }
 
   @override
@@ -89,6 +149,8 @@ class _HomePageState extends State<HomePage> {
       });
     }
   }
+
+  void _onSearchFocus() => setState(() {});
 
   void _onScroll() {
     final show =
@@ -109,6 +171,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _slowTimer?.cancel();
+    _searchFocus.dispose();
     _pageInput.dispose();
     _scrollController
       ..removeListener(_onScroll)
@@ -116,20 +179,24 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
-  /// 内容过滤的签名：开关或关键词变化后首页要按新规则重新加载。
-  String _filterSignature(AppState app) {
+  /// 同一成员调整分级或增删家长许可，也要立即重新判断可见性。
+  _HomeScope _scope(AppState app) {
     final filter = app.contentFilter;
-    if (!filter.active) return '0';
-    return '1:${filter.keywords.join('\u0001')}';
+    return (
+      profile: app.activeProfileId,
+      site: app.activeSite?.key,
+      member: app.activeMemberKey,
+      keywords: filter.active ? filter.keywords.join('\u0001') : '',
+      allowances: app.familyRatingRestricted ? app.familyAllowances : null,
+    );
   }
 
   void _scheduleSync(AppState app) {
-    final key =
-        '${app.activeProfileId ?? ''}|${app.activeSite?.key ?? ''}|${_filterSignature(app)}';
+    final key = _scope(app);
     if (key == _loadedSiteKey) return;
     // 站点 / 过滤规则变化时即使上一请求还在跑也重新发起；旧请求由 _loadSeq 丢弃。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _loadHome();
+      if (mounted && _scope(app) == key && key != _loadedSiteKey) _loadHome();
     });
   }
 
@@ -161,11 +228,36 @@ class _HomePageState extends State<HomePage> {
     return '「${site.displayName}」加载超时（${_loadTimeout(site).inSeconds} 秒），请检查网络或切换站点后重试';
   }
 
-  /// 内容过滤开启时，把命中屏蔽词的条目从浏览列表里剔除。
-  List<VodItem> _visibleItems(AppState app, List<VodItem> items) {
-    final filter = app.contentFilter;
-    if (!filter.active) return items;
-    return items.where((item) => !filter.blocksVod(item)).toList();
+  void _clearItems() {
+    _items.clear();
+    _keywordHidden = _profileHidden = 0;
+  }
+
+  /// 缓存、首页和分类分页共用同一份判定，分别统计关键词和档案限制。
+  List<VodItem> _applyItems(
+    AppState app,
+    List<VodItem> items, {
+    bool append = false,
+  }) {
+    if (!append) _clearItems();
+    if (!app.contentFilter.active && !app.familyRatingRestricted) {
+      _items.addAll(items);
+      return items;
+    }
+    final visible = <VodItem>[];
+    for (final item in items) {
+      switch (app.familyVodVerdict(item, surface: FamilySurface.recommend)) {
+        case FamilyContentVerdict.allowed:
+        case FamilyContentVerdict.guardianApproved:
+          visible.add(item);
+        case FamilyContentVerdict.blockedByFilter:
+          _keywordHidden++;
+        default:
+          _profileHidden++;
+      }
+    }
+    _items.addAll(visible);
+    return visible;
   }
 
   /// 内容过滤开启时，把命中屏蔽词的分类（如「伦理片」）从分类栏剔除，
@@ -185,40 +277,22 @@ class _HomePageState extends State<HomePage> {
     final app = AppScope.of(context);
     final site = app.activeSite;
     _folders.clear();
-    // 网盘配置源返回的是 Android 操作项，桌面端直接展示宿主自己的登录面板，
-    // 不再拉起蜘蛛（部分壳类在桌面端会卡在解包/初始化，首页永远等不到结果）。
-    if (site != null && isDriveConfigSource(site)) {
-      _loadSeq++;
-      _stopSlowHint();
-      setState(() {
-        _loadedSiteKey =
-            '${app.activeProfileId ?? ''}|${site.key}|${_filterSignature(app)}';
-        _data = null;
-        _items.clear();
-        _hidden = 0;
-        _loading = false;
-        _loadingMore = false;
-        _slowLoading = false;
-        _error = null;
-        _tid = null;
-        _pg = 1;
-        _hasMore = false;
-        _pageInput.text = '1';
-      });
-      return;
-    }
+    // 配置源优先走源自己的首页（原生配置中心：条目带 action → 蜘蛛返回 web 页面）。
+    // 拉不到（超时 / 报错 / 没有任何条目）才回落到宿主自建的网盘面板 ——
+    // 部分加固壳在桌面端会卡在解包 / 初始化，首页永远等不到结果。
+    final configSource = site != null && isDriveConfigSource(site);
+    if (configSource) _driveConfigFallback = false;
     if (site == null) {
       _loadSeq++;
       _stopSlowHint();
       setState(() {
-        _loadedSiteKey =
-            '${app.activeProfileId ?? ''}||${_filterSignature(app)}';
+        _loadedSiteKey = _scope(app);
         _data = null;
-        _items.clear();
-        _hidden = 0;
+        _clearItems();
         _loading = false;
         _loadingMore = false;
         _slowLoading = false;
+        _revalidating = false;
         _error = null;
         _tid = null;
         _pg = 1;
@@ -228,31 +302,96 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     final seq = ++_loadSeq;
-    _loadedSiteKey =
-        '${app.activeProfileId ?? ''}|${site.key}|${_filterSignature(app)}';
+    if (_scope(app) != _loadedSiteKey) _data = null;
+    _loadedSiteKey = _scope(app);
+    _cachedOnly = false;
     setState(() {
       _loading = true;
       _loadingMore = false;
       _slowLoading = false;
+      _revalidating = false;
       _error = null;
       _tid = null;
       _filters = {};
       _pg = 1;
       _hasMore = false;
       _pageInput.text = '1';
-      _items.clear();
-      _hidden = 0;
+      _clearItems();
     });
-    _startSlowHint();
+    // JAR 源冷启动要十几秒到几分钟：先把上次成功的首页内容顶上，后台照常请求，
+    // 回来后整页替换并写盘。CMS / JS / PY 源本来就快，不走缓存。
+    final cacheKey = site.isJarSpider
+        ? homeCacheKey(profileId: app.activeProfileId ?? '', site: site)
+        : null;
+    if (cacheKey != null) {
+      final text = await homeCacheRead(cacheKey);
+      if (!mounted || seq != _loadSeq) return;
+      final cached = text == null
+          ? null
+          : decodeHomeCache(
+              text,
+              nowMs: DateTime.now().millisecondsSinceEpoch,
+            )?.result;
+      if (cached != null && cached.items.isNotEmpty) {
+        final classes = _visibleClasses(app, cached.classes);
+        _stopSlowHint();
+        setState(() {
+          final visible = _applyItems(app, cached.items);
+          _data = CmsResult(
+            classes: classes,
+            items: visible,
+            page: cached.page,
+            pagecount: cached.pagecount,
+            total: cached.total,
+            homeFallback: cached.homeFallback,
+          );
+          _revalidating = true;
+        });
+      }
+    }
+    if (!_revalidating) _startSlowHint();
     try {
+      final jar = app.sourceService.jar;
+      if (jar.supportsAListLogin(site)) {
+        final ready = await jar.prepareAListLogin(site, (origin) async {
+          if (!mounted || seq != _loadSeq) return null;
+          return _showAListLogin(origin);
+        });
+        if (!mounted || seq != _loadSeq) return;
+        if (!ready) {
+          _stopSlowHint();
+          setState(() {
+            _loading = false;
+            _slowLoading = false;
+            _error = '已取消AList登录';
+          });
+          return;
+        }
+      }
       final result = await app.sourceService
           .home(site)
-          .timeout(_loadTimeout(site));
+          .timeout(
+            configSource ? const Duration(seconds: 12) : _loadTimeout(site),
+          );
       if (!mounted || seq != _loadSeq) return;
       _stopSlowHint();
-      final visible = _visibleItems(app, result.items);
+      if (_revalidating &&
+          _items.isNotEmpty &&
+          result.items.isEmpty &&
+          !configSource) {
+        final freshClasses = _visibleClasses(app, result.classes);
+        setState(() {
+          if (freshClasses.isNotEmpty) {
+            _data = CmsResult(classes: freshClasses, items: _items.toList());
+          }
+          _loading = _slowLoading = _revalidating = false;
+          _cachedOnly = true;
+        });
+        return;
+      }
       final classes = _visibleClasses(app, result.classes);
       setState(() {
+        final visible = _applyItems(app, result.items);
         _data = CmsResult(
           classes: classes,
           items: visible,
@@ -261,30 +400,131 @@ class _HomePageState extends State<HomePage> {
           total: result.total,
           homeFallback: result.homeFallback,
         );
-        _items
-          ..clear()
-          ..addAll(visible);
-        _hidden = result.items.length - visible.length;
         _loading = false;
         _slowLoading = false;
+        _revalidating = false;
       });
+      if (configSource && result.items.isEmpty && result.classes.isEmpty) {
+        _showDriveConfigFallback(app, site);
+        return;
+      }
+      if (cacheKey != null && result.items.isNotEmpty) {
+        unawaited(
+          homeCacheWrite(
+            cacheKey,
+            encodeHomeCache(
+              result,
+              savedAtMs: DateTime.now().millisecondsSinceEpoch,
+            ),
+          ),
+        );
+      }
     } on TimeoutException {
       if (!mounted || seq != _loadSeq) return;
+      if (configSource) {
+        _showDriveConfigFallback(app, site);
+        return;
+      }
       _stopSlowHint();
       setState(() {
         _loading = false;
         _slowLoading = false;
+        _revalidating = false;
         _error = _timeoutMessage(site);
       });
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
+      if (configSource) {
+        _showDriveConfigFallback(app, site);
+        return;
+      }
       _stopSlowHint();
       setState(() {
         _loading = false;
         _slowLoading = false;
-        _error = e.toString();
+        _revalidating = false;
+        _error =
+            app.sourceService.jar.supportsAListLogin(site) &&
+                e is SourceException
+            ? e.message
+            : classifySpiderFailure(e).message;
       });
     }
+  }
+
+  /// 配置源拉不到原生首页：清空列表，build 里改渲染宿主自建的网盘面板。
+  void _showDriveConfigFallback(AppState app, SourceBean site) {
+    _loadSeq++;
+    _stopSlowHint();
+    setState(() {
+      _driveConfigFallback = true;
+      _loadedSiteKey = _scope(app);
+      _data = null;
+      _clearItems();
+      _loading = false;
+      _loadingMore = false;
+      _slowLoading = false;
+      _revalidating = false;
+      _error = null;
+      _tid = null;
+      _pg = 1;
+      _hasMore = false;
+      _pageInput.text = '1';
+    });
+  }
+
+  Future<Map<String, String>?> _showAListLogin(String origin) {
+    var username = '';
+    var password = '';
+    return showDialog<Map<String, String>>(
+      context: context,
+      builder: (context) {
+        void submit() =>
+            Navigator.of(context)
+                .pop({'username': username, 'password': password});
+
+        return AlertDialog(
+          scrollable: true,
+          title: const Text('登录 AList'),
+          content: SizedBox(
+            width: 320,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  origin,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 20),
+                TextField(
+                  autofocus: true,
+                  decoration: const InputDecoration(labelText: '用户名'),
+                  textInputAction: TextInputAction.next,
+                  onChanged: (value) => username = value,
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  decoration: const InputDecoration(labelText: '密码'),
+                  obscureText: true,
+                  onChanged: (value) => password = value,
+                  onSubmitted: (_) => submit(),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(onPressed: submit, child: const Text('登录')),
+          ],
+        );
+      },
+    );
   }
 
   /// 加载分类页。[append] 为 true 时按瀑布模式追加下一页，否则按指定页码整页替换。
@@ -315,6 +555,7 @@ class _HomePageState extends State<HomePage> {
         _loading = true;
         _loadingMore = false;
         _slowLoading = false;
+        _revalidating = false;
         _error = null;
       }
       _tid = tid;
@@ -331,18 +572,11 @@ class _HomePageState extends State<HomePage> {
           .timeout(_loadTimeout(site));
       if (!mounted || seq != _loadSeq) return;
       if (!append) _stopSlowHint();
-      final visible = _visibleItems(app, result.items);
-      final hidden = result.items.length - visible.length;
       setState(() {
+        final visible = _applyItems(app, result.items, append: append);
         if (append) {
-          _items.addAll(visible);
-          _hidden += hidden;
           _loadingMore = false;
         } else {
-          _items
-            ..clear()
-            ..addAll(visible);
-          _hidden = hidden;
           _data = CmsResult(
             // 分类接口一般不带 class 列表，沿用首页已过滤的那份。
             classes: result.classes.isNotEmpty
@@ -393,7 +627,7 @@ class _HomePageState extends State<HomePage> {
       if (!mounted || seq != _loadSeq) return;
       if (append) {
         setState(() => _loadingMore = false);
-        _toast('加载更多失败：$e');
+        _toast('加载更多失败：${classifySpiderFailure(e).message}');
         return;
       }
       _stopSlowHint();
@@ -401,7 +635,7 @@ class _HomePageState extends State<HomePage> {
         _loading = false;
         _loadingMore = false;
         _slowLoading = false;
-        _error = e.toString();
+        _error = classifySpiderFailure(e).message;
       });
     }
   }
@@ -469,13 +703,16 @@ class _HomePageState extends State<HomePage> {
     _scheduleSync(app);
 
     if (app.config == null) return const _OnboardingView();
+    // 在下一帧重新加载之前就卸载旧成员的目录、搜索输入和续播封面。
+    if (_loadedSiteKey != _scope(app)) return const SizedBox.shrink();
 
     final site = app.activeSite;
     // 网盘配置源不依赖 JVM / 蜘蛛：即使加固壳解包失败也先给出宿主的登录面板。
-    if (site != null && isDriveConfigSource(site)) {
+    if (site != null && isDriveConfigSource(site) && _driveConfigFallback) {
       return LayoutBuilder(
         builder: (context, constraints) {
           final isNarrow = constraints.maxWidth < 720;
+          final inset = PosterGridLayout(context, constraints.maxWidth).padding;
           return Center(
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: constraints.maxWidth),
@@ -484,16 +721,15 @@ class _HomePageState extends State<HomePage> {
                 slivers: [
                   SliverToBoxAdapter(
                     child: Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        isNarrow ? 18 : 28,
-                        8,
-                        isNarrow ? 18 : 28,
-                        12,
-                      ),
+                      padding: EdgeInsets.fromLTRB(inset, 8, inset, 12),
                       child: _Header(
+                        searchFocus: _searchFocus,
+                        searchExpanded: _searchExpanded,
+                        onFocusSearch: _focusSearch,
+                        onDismissSearch: _dismissSearch,
                         onImport: () => _showImport(context),
                         onPickSource: () => showSourcePicker(context),
-                        hidden: 0,
+                        isNarrow: isNarrow,
                       ),
                     ),
                   ),
@@ -503,7 +739,14 @@ class _HomePageState extends State<HomePage> {
                         constraints: const BoxConstraints(maxWidth: 760),
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
-                          child: DriveConfigPanel(app: app, site: site),
+                          child: DriveConfigPanel(
+                            app: app,
+                            site: site,
+                            classNames: [
+                              for (final c in _data?.classes ?? const [])
+                                c.name,
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -527,295 +770,370 @@ class _HomePageState extends State<HomePage> {
         final width = constraints.maxWidth;
         final isNarrow = width < 720;
         final maxContent = width;
-        // 每行封面数：0 = 自动（沿用 188px 自适应），4-8 = 按窗口宽度算死列数。
-        final columns = app.homeColumns;
-        final gridPadding = isNarrow ? 18.0 : 28.0;
-        const gridSpacing = 14.0;
-        var maxExtent = 188.0;
-        var mainExtent = 292.0;
-        final SliverGridDelegate gridDelegate;
-        if (columns >= 2) {
-          final gridWidth = maxContent - gridPadding * 2;
-          final extent = gridWidth > 0
-              ? (gridWidth - gridSpacing * (columns - 1)) / columns
-              : 188.0;
-          final cardWidth = extent > 0 ? extent : 188.0;
-          gridDelegate = SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: columns,
-            mainAxisExtent: cardWidth * 292 / 188,
-            crossAxisSpacing: gridSpacing,
-            mainAxisSpacing: 18,
-          );
-        } else {
-          if (!kIsWeb &&
-              defaultTargetPlatform == TargetPlatform.android &&
-              MediaQuery.orientationOf(context) == Orientation.portrait) {
-            // 安卓手机竖屏：自动模式下至少排 3 个封面，避免一行只有两张、
-            // 封面巨大且首屏只能看到两三部片。
-            final gridWidth = maxContent - gridPadding * 2;
-            if (gridWidth > 0) {
-              final extent = (gridWidth - gridSpacing * 2) / 3;
-              maxExtent = extent.clamp(96.0, 188.0);
-              mainExtent = maxExtent * 1.5 + 44;
-            }
-          }
-          gridDelegate = SliverGridDelegateWithMaxCrossAxisExtent(
-            maxCrossAxisExtent: maxExtent,
-            mainAxisExtent: mainExtent,
-            crossAxisSpacing: gridSpacing,
-            mainAxisSpacing: 18,
-          );
-        }
-        return Center(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxContent),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                CustomScrollView(
-                  controller: _scrollController,
-                  slivers: [
-                    SliverToBoxAdapter(
-                      child: Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          isNarrow ? 18 : 28,
-                          8,
-                          isNarrow ? 18 : 28,
-                          12,
-                        ),
-                        child: _Header(
-                          onImport: () => _showImport(context),
-                          onPickSource: () => showSourcePicker(context),
-                          hidden: _hidden,
-                        ),
-                      ),
-                    ),
-                    SliverToBoxAdapter(
-                      child: Padding(
-                        key: _categoryBarKey,
-                        padding: EdgeInsets.fromLTRB(
-                          isNarrow ? 18 : 28,
-                          10,
-                          isNarrow ? 18 : 28,
-                          10,
-                        ),
-                        child: _CategoryBar(
-                          classes: _data?.classes ?? const [],
-                          selected: _folders.isEmpty
-                              ? _tid
-                              : _folders.first.parentTid,
-                          hasFilters:
-                              _currentClass?.filters.isNotEmpty ?? false,
-                          onSelect: (id) {
-                            _folders.clear();
-                            _loadCategory(id);
-                          },
-                          onFilter: () {
-                            final cls = _currentClass;
-                            _pickFilters(cls);
-                          },
-                        ),
-                      ),
-                    ),
-                    if (_folders.isNotEmpty)
+        final layout = PosterGridLayout(
+          context,
+          width,
+          columns: app.homeColumns,
+        );
+        final inset = layout.padding;
+        final picks = _continueWatching(app, site);
+        // 保留所有海报和右键操作，首排优先展示与上方不同的内容。
+        final pinned = {for (final pick in picks) pick.item};
+        final catalog =
+            pinned.isEmpty ||
+                _items.length - pinned.length < layout.delegate.crossAxisCount
+            ? _items
+            : [
+                for (final item in _items)
+                  if (!pinned.contains(item)) item,
+                for (final item in _items)
+                  if (pinned.contains(item)) item,
+              ];
+        final searchOpen =
+            (isNarrow && _searchExpanded) || _searchFocus.hasFocus;
+        return DiscoveryNavigation(
+          canGoBack: searchOpen || _folders.isNotEmpty,
+          onBack: searchOpen ? _dismissSearch : _leaveFolder,
+          onFind: site.searchable == 1 ? _focusSearch : null,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxContent),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  CustomScrollView(
+                    controller: _scrollController,
+                    slivers: [
                       SliverToBoxAdapter(
                         child: Padding(
                           padding: EdgeInsets.fromLTRB(
-                            isNarrow ? 18 : 28,
-                            0,
-                            isNarrow ? 18 : 28,
-                            8,
-                          ),
-                          child: Row(
-                            children: [
-                              TextButton.icon(
-                                onPressed: _leaveFolder,
-                                icon: const Icon(
-                                  Icons.arrow_back_rounded,
-                                  size: 18,
-                                ),
-                                label: Text(
-                                  _folders.last.parentName.isEmpty
-                                      ? '返回分类'
-                                      : '返回「${_folders.last.parentName}」',
-                                ),
-                                style: TextButton.styleFrom(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 8,
-                                  ),
-                                  tapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  _folders
-                                      .map((folder) => folder.name)
-                                      .join(' / '),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelMedium?.copyWith(
-                                    color: theme.colorScheme.onSurface
-                                        .withValues(alpha: 0.55),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    if (_loading) ...[
-                      SliverToBoxAdapter(
-                        child: Padding(
-                          padding: EdgeInsets.fromLTRB(
-                            isNarrow ? 18 : 28,
-                            2,
-                            isNarrow ? 18 : 28,
+                            inset,
+                            isNarrow ? 4 : 12,
+                            inset,
                             6,
                           ),
-                          child: _LoadingBanner(
-                            siteName: site.displayName,
-                            jarSource: site.isJarSpider,
-                            slow: _slowLoading,
+                          child: _Header(
+                            searchFocus: _searchFocus,
+                            searchExpanded: _searchExpanded,
+                            onFocusSearch: _focusSearch,
+                            onDismissSearch: _dismissSearch,
+                            onImport: () => _showImport(context),
                             onPickSource: () => showSourcePicker(context),
+                            hidden: _hidden,
+                            isNarrow: isNarrow,
                           ),
                         ),
                       ),
-                      SliverPadding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: isNarrow ? 18 : 28,
-                        ),
-                        sliver: _SkeletonGrid(gridDelegate: gridDelegate),
-                      ),
-                    ] else if (_error != null)
-                      SliverFillRemaining(
-                        hasScrollBody: false,
-                        child: EmptyState(
-                          icon: Icons.cloud_off_rounded,
-                          title: '加载失败',
-                          message: _error,
-                          action: Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            alignment: WrapAlignment.center,
-                            children: [
-                              FilledButton.tonalIcon(
-                                onPressed: _retry,
-                                icon: const Icon(Icons.refresh_rounded),
-                                label: const Text('重试'),
+                      if (picks.isNotEmpty && !(isNarrow && searchOpen))
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: EdgeInsets.only(
+                              top: 6,
+                              bottom: isNarrow || _compactHome ? 8 : 20,
+                            ),
+                            child: _ScreeningShelf(
+                              picks: picks,
+                              inset: inset,
+                              onOpen: (pick, play) => _openDetail(
+                                context,
+                                pick.item,
+                                autoPlay: play,
                               ),
-                              TextButton.icon(
-                                onPressed: () => showSourcePicker(context),
-                                icon: const Icon(Icons.dns_rounded),
-                                label: const Text('切换站点'),
-                              ),
-                            ],
+                            ),
                           ),
                         ),
-                      )
-                    else if (_items.isEmpty)
-                      SliverFillRemaining(
-                        hasScrollBody: false,
-                        child: EmptyState(
-                          icon: Icons.movie_filter_outlined,
-                          title: _hidden > 0 ? '内容被过滤规则隐藏' : '这个站点暂时没有内容',
-                          message: _hidden > 0
-                              ? '本页 $_hidden 条内容命中了屏蔽词，可在 设置 → 内容过滤 里调整'
-                              : '换一个站点或分类看看',
-                        ),
-                      )
-                    else
-                      SliverPadding(
-                        padding: EdgeInsets.fromLTRB(
-                          isNarrow ? 18 : 28,
-                          4,
-                          isNarrow ? 18 : 28,
-                          12,
-                        ),
-                        sliver: SliverGrid(
-                          gridDelegate: gridDelegate,
-                          delegate: SliverChildBuilderDelegate((
-                            context,
-                            index,
-                          ) {
-                            final item = _items[index];
-                            return PosterCard(
-                              item: item,
-                              badge: item.isFolder ? '分类' : '',
-                              onTap: () => _openDetail(context, item),
-                              onSecondaryLongPress: () =>
-                                  AppScope.of(context).requestSearch(item.name),
-                            );
-                          }, childCount: _items.length),
-                        ),
-                      ),
-                    if (!_loading && _items.isNotEmpty && _tid != null)
                       SliverToBoxAdapter(
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
-                          child: Center(
-                            child: waterfall
-                                ? (_loadingMore
-                                      ? const SizedBox(
-                                          width: 22,
-                                          height: 22,
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                          ),
-                                        )
-                                      : const SizedBox.shrink())
-                                : _PageBar(
-                                    page: _pg,
-                                    pageCount: _data?.pagecount ?? 0,
-                                    hasMore: _hasMore,
-                                    loading: _loading,
-                                    controller: _pageInput,
-                                    onPrev: () =>
-                                        _loadCategory(_tid, page: _pg - 1),
-                                    onNext: () =>
-                                        _loadCategory(_tid, page: _pg + 1),
-                                    onJump: _jumpToPage,
-                                  ),
+                          key: _categoryBarKey,
+                          // 抵消首项的左内边距，使「推荐」与海报网格对齐。
+                          padding: EdgeInsets.fromLTRB(
+                            inset - _CategoryTab.labelPadding.left,
+                            0,
+                            inset,
+                            12,
+                          ),
+                          child: _CategoryBar(
+                            classes: _data?.classes ?? const [],
+                            selected: _folders.isEmpty
+                                ? _tid
+                                : _folders.first.parentTid,
+                            filterCount: _filters.length,
+                            hasFilters:
+                                _currentClass?.filters.isNotEmpty ?? false,
+                            onSelect: (id) {
+                              _folders.clear();
+                              _loadCategory(id);
+                            },
+                            onFilter: () {
+                              final cls = _currentClass;
+                              _pickFilters(cls);
+                            },
                           ),
                         ),
                       ),
-                    const SliverToBoxAdapter(child: SizedBox(height: 56)),
-                  ],
-                ),
-                // 换页模式不展示「回到顶部」；瀑布模式保留。
-                if (waterfall)
-                  Positioned(
-                    right: 18,
-                    bottom: 16,
-                    child: IgnorePointer(
-                      ignoring: !_showBackToTop,
-                      child: AnimatedOpacity(
-                        opacity: _showBackToTop ? 1 : 0,
-                        duration: const Duration(milliseconds: 180),
-                        curve: Curves.easeOut,
-                        child: Tooltip(
-                          message: '回到顶部',
-                          child: Material(
-                            color: theme.colorScheme.surfaceContainerHighest
-                                .withValues(alpha: 0.9),
-                            elevation: 3,
-                            shape: const CircleBorder(),
-                            child: InkWell(
-                              customBorder: const CircleBorder(),
-                              onTap: () => _scrollController.animateTo(
-                                0,
-                                duration: const Duration(milliseconds: 320),
-                                curve: Curves.easeOutCubic,
+                      if (_folders.isNotEmpty)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: EdgeInsets.fromLTRB(inset, 0, inset, 8),
+                            child: Row(
+                              children: [
+                                Flexible(
+                                  child: TextButton.icon(
+                                    onPressed: _leaveFolder,
+                                    icon: const Icon(
+                                      Icons.arrow_back_rounded,
+                                      size: 18,
+                                    ),
+                                    label: Text(
+                                      _folders.last.parentName.isEmpty
+                                          ? '返回分类'
+                                          : '返回「${_folders.last.parentName}」',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    style: TextButton.styleFrom(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 8,
+                                      ),
+                                      tapTargetSize:
+                                          MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    _folders
+                                        .map((folder) => folder.name)
+                                        .join(' / '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelMedium
+                                        ?.copyWith(
+                                          color: theme.colorScheme.onSurface
+                                              .withValues(alpha: 0.55),
+                                        ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (_loading && !_revalidating) ...[
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: EdgeInsets.fromLTRB(inset, 2, inset, 6),
+                            child: _LoadingBanner(
+                              siteName: site.displayName,
+                              jarSource: site.isJarSpider,
+                              slow: _slowLoading,
+                              onPickSource: () => showSourcePicker(context),
+                            ),
+                          ),
+                        ),
+                        SliverPadding(
+                          padding: EdgeInsets.symmetric(horizontal: inset),
+                          sliver: layout.skeleton(context),
+                        ),
+                      ] else if (_error != null)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: EmptyState(
+                            icon: Icons.cloud_off_rounded,
+                            title: '加载失败',
+                            message: _error,
+                            action: Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.center,
+                              children: [
+                                if (sourceWebPage(site) case final page?)
+                                  SourceWebButton(page: page, title: '打开站点目录'),
+                                FilledButton.tonalIcon(
+                                  onPressed: _retry,
+                                  icon: const Icon(Icons.refresh_rounded),
+                                  label: const Text('重试'),
+                                ),
+                                TextButton.icon(
+                                  onPressed: () => showSourcePicker(context),
+                                  icon: const Icon(Icons.dns_rounded),
+                                  label: const Text('切换站点'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      else if (_items.isEmpty)
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: EmptyState(
+                            icon: Icons.movie_filter_outlined,
+                            title: _hidden > 0 ? '本页内容已隐藏' : '未读取到站点内容',
+                            message: _hidden > 0
+                                ? _hiddenMessage
+                                : site.api == 'csp_Czsapp'
+                                ? '站点可能需要网页验证，可打开站点目录查看'
+                                : site.api == 'csp_HDmoli'
+                                ? '站点未返回影片，请检查订阅中的域名是否仍可用'
+                                : '换一个站点或分类看看',
+                            action: _hidden > 0
+                                ? null
+                                : Wrap(
+                                    spacing: 8,
+                                    alignment: WrapAlignment.center,
+                                    children: [
+                                      if (sourceWebPage(site) case final page?)
+                                        SourceWebButton(
+                                          page: page,
+                                          title: '打开站点目录',
+                                        ),
+                                      TextButton.icon(
+                                        onPressed: _retry,
+                                        icon: const Icon(Icons.refresh_rounded),
+                                        label: const Text('重试'),
+                                      ),
+                                      TextButton.icon(
+                                        onPressed: () =>
+                                            showSourcePicker(context),
+                                        icon: const Icon(
+                                          Icons.swap_horiz_rounded,
+                                        ),
+                                        label: const Text('换源'),
+                                      ),
+                                    ],
+                                  ),
+                          ),
+                        )
+                      else ...[
+                        if (_cachedOnly && _tid == null)
+                          SliverToBoxAdapter(
+                            child: ListTile(
+                              title: const Text('站点未返回新内容，正在显示上次的目录'),
+                              trailing: TextButton(
+                                onPressed: _retry,
+                                child: const Text('刷新'),
                               ),
-                              child: SizedBox(
-                                width: 42,
-                                height: 42,
-                                child: Icon(
-                                  Icons.vertical_align_top_rounded,
-                                  size: 20,
-                                  color: theme.colorScheme.primary,
+                            ),
+                          ),
+                        if (_revalidating)
+                          SliverToBoxAdapter(
+                            child: Padding(
+                              padding: EdgeInsets.fromLTRB(inset, 0, inset, 10),
+                              child: Row(
+                                children: [
+                                  const SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      '正在更新「${site.displayName}」的最新内容…',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: theme.textTheme.labelMedium
+                                          ?.copyWith(
+                                            color: theme.colorScheme.onSurface
+                                                .withValues(alpha: 0.6),
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(inset, 4, inset, 12),
+                          sliver: SliverGrid(
+                            gridDelegate: layout.delegate,
+                            delegate: SliverChildBuilderDelegate((
+                              context,
+                              index,
+                            ) {
+                              final item = catalog[index];
+                              return PosterCard(
+                                captionHeight: layout.captionHeight,
+                                item: item,
+                                badge: item.isFolder ? '分类' : '',
+                                onTap: () => _openDetail(context, item),
+                                onSecondaryLongPress: () =>
+                                    AppScope.of(context)
+                                        .requestSearch(item.name),
+                              );
+                            }, childCount: _items.length),
+                          ),
+                        ),
+                      ],
+                      if (!_loading && _items.isNotEmpty && _tid != null)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(18, 4, 18, 30),
+                            child: Center(
+                              child: waterfall
+                                  ? (_loadingMore
+                                        ? const SizedBox(
+                                            width: 22,
+                                            height: 22,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          )
+                                        : const SizedBox.shrink())
+                                  : _PageBar(
+                                      page: _pg,
+                                      pageCount: _data?.pagecount ?? 0,
+                                      hasMore: _hasMore,
+                                      loading: _loading,
+                                      controller: _pageInput,
+                                      onPrev: () =>
+                                          _loadCategory(_tid, page: _pg - 1),
+                                      onNext: () =>
+                                          _loadCategory(_tid, page: _pg + 1),
+                                      onJump: _jumpToPage,
+                                    ),
+                            ),
+                          ),
+                        ),
+                      const SliverToBoxAdapter(child: SizedBox(height: 56)),
+                    ],
+                  ),
+                  // 换页模式不展示「回到顶部」；瀑布模式保留。
+                  if (waterfall)
+                    Positioned(
+                      right: 18,
+                      bottom: 16,
+                      child: IgnorePointer(
+                        ignoring: !_showBackToTop,
+                        child: AnimatedOpacity(
+                          opacity: _showBackToTop ? 1 : 0,
+                          duration: const Duration(milliseconds: 180),
+                          curve: Curves.easeOut,
+                          child: Tooltip(
+                            message: '回到顶部',
+                            child: Material(
+                              color: theme.colorScheme.surfaceContainerHighest
+                                  .withValues(alpha: 0.9),
+                              elevation: 3,
+                              shape: const CircleBorder(),
+                              child: InkWell(
+                                customBorder: const CircleBorder(),
+                                onTap: () => _scrollController.animateTo(
+                                  0,
+                                  duration: const Duration(milliseconds: 320),
+                                  curve: Curves.easeOutCubic,
+                                ),
+                                child: SizedBox(
+                                  width: 42,
+                                  height: 42,
+                                  child: Icon(
+                                    Icons.vertical_align_top_rounded,
+                                    size: 20,
+                                    color: theme.colorScheme.primary,
+                                  ),
                                 ),
                               ),
                             ),
@@ -823,8 +1141,8 @@ class _HomePageState extends State<HomePage> {
                         ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -872,31 +1190,111 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  void _openDetail(BuildContext context, VodItem item) {
+  /// 仅在推荐页复用当前可见、同站同 ID 的未看完条目。禁止通过标题猜测，
+  /// 复用海报地址，不预取详情或播放地址。
+  List<_Pick> _continueWatching(AppState app, SourceBean site) {
+    if (_tid != null ||
+        _loadedSiteKey != _scope(app) ||
+        _loading ||
+        _items.isEmpty ||
+        _error != null ||
+        app.playerSettings.incognito ||
+        app.familyRestrictedActive ||
+        _folders.isNotEmpty ||
+        site.isDouban ||
+        isDriveConfigSource(site)) {
+      return const [];
+    }
+    if (app.history.isEmpty && (_compactHome || _items.length < 8)) {
+      return const [];
+    }
+    final visible = {
+      for (final item in _items)
+        if (item.sourceKey == site.key &&
+            item.id.isNotEmpty &&
+            !item.isFolder &&
+            !item.isAction)
+          item.id: item,
+    };
+    final picks = <_Pick>[];
+    for (final history in app.history) {
+      if (history.sourceKey != site.key ||
+          history.progress <= 0 ||
+          history.progress >= 1 ||
+          history.episodeIndex < 0 ||
+          history.vodId != history.detailLookupId) {
+        continue;
+      }
+      final item = visible[history.vodId];
+      if (item != null &&
+          item.name == history.name &&
+          history.key == '${site.key}|${item.id}' &&
+          app.familyAllowsHistory(history)) {
+        picks.add(_Pick(item, history));
+        visible.remove(item.id);
+        if (picks.length == 3) break;
+      }
+    }
+    // 紧凑续播条只展示真实进度，不用推荐海报补位。
+    if (_compactHome) return picks;
+    // 没有历史时只在纯影片推荐列表展示首部，不把目录或操作项当作影片。
+    if (picks.isEmpty &&
+        visible.length >= 8 &&
+        visible.length == _items.length) {
+      for (final item in _items) {
+        if (item.cleanPic.isNotEmpty) {
+          picks.add(_Pick(item, null));
+          break;
+        }
+      }
+    }
+    return picks;
+  }
+
+  Future<void> _openDetail(
+    BuildContext context,
+    VodItem item, {
+    bool autoPlay = false,
+  }) async {
     if (item.isFolder) {
       _enterFolder(item);
       return;
     }
+    // 条目带 action：走 TVBox 原生配置中心（蜘蛛返回 web 页面 / msg 提示）。
+    if (await tryHandleSpiderAction(context, item)) return;
+    if (!context.mounted) return;
     final app = AppScope.of(context);
-    // 云盘配置源返回的是「登入 / 清除 / 排序 / 授权」这类操作项，没有影片详情；
-    // 直接换成宿主的网盘登录面板，否则点进去只有一段说明。
+    // 源没有实现 action（或调用失败）时，云盘配置源的操作项仍回落到宿主自己的
+    // 网盘登录面板，否则点进去只有一段说明。
     final configSite = _driveConfigSite(app, item);
     if (configSite != null) {
-      unawaited(showDriveConfigActionSheet(context, app, item, configSite));
+      unawaited(
+        showDriveConfigActionSheet(
+          context,
+          app,
+          item,
+          configSite,
+          classNames: [for (final c in _data?.classes ?? const []) c.name],
+        ),
+      );
       return;
     }
     // 豆瓣/豆豆片单这类推荐源只有推荐数据（详情为空、没有可播线路），
-    // 点击直接全源搜索片名。部分推荐卡片还会把片名本身当作 id。
-    final titleOnly =
-        item.id.trim().isNotEmpty && item.id.trim() == item.name.trim();
-    if (app.activeSiteIsDouban ||
-        app.isDoubanSourceKey(item.sourceKey) ||
-        titleOnly) {
+    // 点击直接全源搜索片名。普通源即使漏返 vod_id、退化成 id==name，
+    // 也必须打开详情，不能仅凭片名与 ID 相同就改成搜索。
+    if (shouldSearchInsteadOfDetail(
+      item,
+      isDoubanSource:
+          app.activeSiteIsDouban || app.isDoubanSourceKey(item.sourceKey),
+    )) {
       app.requestSearch(item.name);
       return;
     }
-    Navigator.of(context)
-        .push(MaterialPageRoute(builder: (_) => DetailPage(item: item)));
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DetailPage(item: item, autoPlay: autoPlay),
+      ),
+    );
   }
 
   /// 条目所属的站点是网盘配置源时返回它（当前站点优先，其次按来源 key 找回）。
@@ -910,16 +1308,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _showImport(BuildContext context) async {
+    // 成功提示已统一在 showImportConfigSheet 里弹出（设置页入口也能看到）。
     final outcome = await showImportConfigSheet(context);
     if (outcome == null || !context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '已导入 ${outcome.profile.name} · ${outcome.report.ok} 个可用站点'
-          '${outcome.report.degraded > 0 ? '，${outcome.report.degraded} 个降级' : ''}',
-        ),
-      ),
-    );
     await _loadHome();
   }
 }
@@ -941,17 +1332,517 @@ class _FolderEntry {
   final Map<String, String> filters;
 }
 
+class _Pick {
+  const _Pick(this.item, this.history);
+  final VodItem item;
+  final HistoryItem? history;
+
+  String get info {
+    final h = history;
+    return [
+      if (h == null) ...[
+        item.year,
+        item.type,
+        item.remarks,
+      ] else ...[
+        if (h.episodeName != h.name) h.episodeName,
+        '已看 ${(h.progress * 100).round().clamp(0, 99)}%',
+      ],
+    ].where((part) => part.isNotEmpty).join(' · ');
+  }
+}
+
+class _ScreeningShelf extends StatelessWidget {
+  const _ScreeningShelf({
+    required this.picks,
+    required this.inset,
+    required this.onOpen,
+  });
+  final List<_Pick> picks;
+  final double inset;
+  final void Function(_Pick, bool) onOpen;
+
+  Widget _art(_Pick pick, {int width = 640}) {
+    final item = pick.item;
+    const fallback = ColoredBox(
+      color: Color(0xff242830),
+      child: Center(
+        child: Icon(Icons.movie_outlined, color: Colors.white38, size: 38),
+      ),
+    );
+    if (item.cleanPic.isEmpty) return fallback;
+    return PosterImage(
+      name: item.name,
+      year: item.year,
+      cacheWidth: width,
+      sources: [(item.cleanPic, item.picHeaders)],
+      placeholder: fallback,
+      lookup: (_, _) async => null,
+    );
+  }
+
+  Widget _progress(_Pick pick, Color color) => LinearProgressIndicator(
+    value: pick.history!.progress,
+    minHeight: 3,
+    color: color,
+    backgroundColor: color.withValues(alpha: .22),
+  );
+
+  Widget _resumeCard(
+    BuildContext context,
+    _Pick pick, {
+    required bool showLabel,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final accent = AppTheme.accentForeground(colors);
+    final item = pick.item;
+    return Material(
+      color: colors.surfaceContainer,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        children: [
+          Expanded(
+            child: InkWell(
+              key: ValueKey('shelf-${item.id}'),
+              onTap: () => onOpen(pick, true),
+              onLongPress: () => onOpen(pick, false),
+              child: Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: Row(
+                  children: [
+                    if (item.cleanPic.isNotEmpty)
+                      SizedBox(
+                        width: 42,
+                        height: 63,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          child: _art(pick, width: 128),
+                        ),
+                      ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium,
+                          ),
+                          Text(
+                            pick.info,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          _progress(pick, accent),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Tooltip(
+                      message: '继续观看',
+                      excludeFromSemantics: showLabel,
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.play_circle_fill_rounded,
+                            size: 32,
+                            color: accent,
+                          ),
+                          if (showLabel) ...[
+                            const SizedBox(width: 5),
+                            Text(
+                              '继续观看',
+                              style: theme.textTheme.labelLarge?.copyWith(
+                                color: accent,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: '查看详情',
+            onPressed: () => onOpen(pick, false),
+            icon: const Icon(Icons.info_outline_rounded, size: 20),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _resumeStrip(double width, double scale) {
+    const gap = 12.0;
+    // 能放下时平铺，窄屏露出下一条的边缘，提示可以横向滑动。
+    final share = (width - gap * (picks.length - 1)) / picks.length;
+    final cardWidth = math.min(
+      440.0,
+      picks.length == 1 || share >= 300 ? share : width * .91,
+    );
+    return SizedBox(
+      key: const Key('home-resume-strip'),
+      height: math.max(80.0, 52 * scale + 20),
+      child: ScrollConfiguration(
+        behavior: const MouseDragScrollBehavior(),
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          padding: EdgeInsets.symmetric(horizontal: inset),
+          itemCount: picks.length,
+          separatorBuilder: (_, _) => const SizedBox(width: gap),
+          itemBuilder: (context, i) => SizedBox(
+            width: cardWidth,
+            child: _resumeCard(
+              context,
+              picks[i],
+              showLabel: cardWidth >= 360 && scale <= 1.3,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _lead(BuildContext context, _Pick pick, {required bool compact}) {
+    final theme = Theme.of(context);
+    final resume = pick.history != null;
+    final hasArt = pick.item.cleanPic.isNotEmpty;
+    final textColor = compact ? Colors.white : theme.colorScheme.onSurface;
+    void open() => onOpen(pick, resume);
+    final title = Text(
+      pick.item.name,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: theme.textTheme.headlineMedium?.copyWith(
+        fontSize: compact ? 24 : 34,
+        height: 1.2,
+        color: textColor,
+      ),
+    );
+    final info = Text(
+      pick.info,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: theme.textTheme.bodyMedium?.copyWith(
+        color: compact ? Colors.white : theme.colorScheme.onSurfaceVariant,
+      ),
+    );
+    final action = resume ? '继续观看' : '查看详情';
+    final cover = Stack(
+      fit: StackFit.expand,
+      children: [
+        if (compact && !hasArt)
+          const ColoredBox(color: Color(0xFF232830))
+        else
+          _art(pick),
+        if (compact) ...[
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Colors.transparent, Color(0xE6000000)],
+                stops: [.2, 1],
+              ),
+            ),
+          ),
+          Positioned(
+            left: 18,
+            right: 14,
+            bottom: 18,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [title, const SizedBox(height: 5), info],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: action,
+                  child: CircleAvatar(
+                    radius: 22,
+                    backgroundColor: Colors.white,
+                    child: Icon(
+                      resume
+                          ? Icons.play_arrow_rounded
+                          : Icons.arrow_forward_rounded,
+                      size: 30,
+                      color: Colors.black,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (resume)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: _progress(pick, theme.colorScheme.primary),
+          ),
+        Material(
+          color: Colors.transparent,
+          child: InkWell(
+            key: ValueKey('shelf-${pick.item.id}'),
+            onTap: compact ? open : () => onOpen(pick, false),
+            onLongPress: compact && resume ? () => onOpen(pick, false) : null,
+            focusColor: Colors.white24,
+            hoverColor: Colors.white10,
+          ),
+        ),
+      ],
+    );
+    final frame = ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: cover,
+    );
+    if (compact) return Semantics(button: true, label: action, child: frame);
+    return Row(
+      children: [
+        if (hasArt) ...[
+          Expanded(flex: 6, child: frame),
+          const SizedBox(width: 26),
+        ],
+        Expanded(
+          flex: 5,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (resume) ...[
+                Text(
+                  [
+                    pick.item.year,
+                    pick.item.type,
+                  ].where((s) => s.isNotEmpty).join('  /  '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              title,
+              const SizedBox(height: 8),
+              info,
+              if (!hasArt && resume) ...[
+                const SizedBox(height: 10),
+                _progress(pick, theme.colorScheme.primary),
+              ],
+              const SizedBox(height: 22),
+              Row(
+                children: [
+                  Flexible(
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: textColor,
+                        foregroundColor: theme.scaffoldBackgroundColor,
+                        padding: const EdgeInsets.symmetric(horizontal: 18),
+                        minimumSize: const Size(0, 46),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      onPressed: open,
+                      icon: Icon(
+                        resume
+                            ? Icons.play_arrow_rounded
+                            : Icons.arrow_forward_rounded,
+                        size: 23,
+                      ),
+                      label: Text(
+                        action,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  if (resume) ...[
+                    const SizedBox(width: 8),
+                    IconButton(
+                      tooltip: '查看详情',
+                      onPressed: () => onOpen(pick, false),
+                      icon: const Icon(Icons.info_outline_rounded, size: 21),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _other(BuildContext context, _Pick pick) {
+    final theme = Theme.of(context);
+    return InkWell(
+      onTap: () => onOpen(pick, true),
+      onLongPress: () => onOpen(pick, false),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 4,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(7),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  _art(pick, width: 320),
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: _progress(pick, theme.colorScheme.primary),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            flex: 5,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  pick.item.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium,
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  pick.info,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final width = box.maxWidth - 2 * inset;
+      final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+      if (_compactHome) return _resumeStrip(width, scale);
+      if (width < 680 || (width < 890 && picks.length > 1) || scale > 1.45) {
+        final cardWidth = picks.length > 1
+            ? math.min(410.0, width * .88)
+            : width;
+        final height = math.max(
+          132 * scale,
+          (cardWidth * .59).clamp(158.0, 240.0),
+        );
+        return SizedBox(
+          height: height,
+          child: ScrollConfiguration(
+            behavior: const MouseDragScrollBehavior(),
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: EdgeInsets.symmetric(horizontal: inset),
+              itemCount: picks.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 12),
+              itemBuilder: (context, i) => SizedBox(
+                width: cardWidth,
+                child: _lead(context, picks[i], compact: true),
+              ),
+            ),
+          ),
+        );
+      }
+      return Padding(
+        padding: EdgeInsets.symmetric(horizontal: inset),
+        child: SizedBox(
+          height: math.max(236 * scale, (width * .245).clamp(236.0, 320.0)),
+          child: Row(
+            children: [
+              Expanded(
+                flex: 2,
+                child: _lead(context, picks.first, compact: false),
+              ),
+              if (picks.length > 1) ...[
+                const SizedBox(width: 24),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        '最近在看',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      for (final pick in picks.skip(1)) ...[
+                        const SizedBox(height: 14),
+                        SizedBox(
+                          height: math.max(
+                            74 * scale,
+                            (width * .079).clamp(76.0, 105.0),
+                          ),
+                          child: _other(context, pick),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    },
+  );
+}
+
 class _Header extends StatefulWidget {
   const _Header({
     required this.onImport,
+    required this.searchFocus,
+    required this.searchExpanded,
+    required this.onFocusSearch,
+    required this.onDismissSearch,
     required this.onPickSource,
     this.hidden = 0,
+    this.isNarrow = false,
   });
   final VoidCallback onImport;
+  final FocusNode searchFocus;
+  final bool searchExpanded;
+  final VoidCallback onFocusSearch;
+  final VoidCallback onDismissSearch;
   final VoidCallback onPickSource;
 
   /// 本页被内容过滤隐藏的条数；0 时不显示提示。
   final int hidden;
+
+  /// 窄屏（< 720）：搜索框收成站点行右侧的图标，点击展开成整行。
+  final bool isNarrow;
 
   @override
   State<_Header> createState() => _HeaderState();
@@ -967,12 +1858,57 @@ class _HeaderState extends State<_Header> {
   Timer? _quoteTimer;
   bool _quotesRequested = false;
 
+  /// 「仅搜索当前站点」输入框：回车后跳到搜索页并锁定当前站点。
+  final TextEditingController _searchController = TextEditingController();
+
+  /// 当前站点是否可搜索：不可搜索时输入框置灰并说明原因。
+  bool _canSearchSite(SourceBean? site) => site != null && site.searchable == 1;
+
+  void _submitSiteSearch(AppState app) {
+    final site = app.activeSite;
+    final keyword = _searchController.text.trim();
+    if (site == null || keyword.isEmpty) return;
+    if (!_canSearchSite(site)) return;
+    widget.onDismissSearch();
+    // 锁定当前站点：搜索页只查它，不会退化成全源搜索。
+    app.requestSearch(keyword, siteKey: site.key);
+    _searchController.clear();
+  }
+
+  Widget _siteSearchField(AppState app, SourceBean? site) {
+    final theme = Theme.of(context);
+    final enabled = _canSearchSite(site);
+    final siteName = site?.displayName ?? '';
+    return Tooltip(
+      message: enabled ? '仅搜索「$siteName」' : '当前站点不支持搜索',
+      child: TextField(
+        controller: _searchController,
+        focusNode: widget.searchFocus,
+        enabled: enabled,
+        style: theme.textTheme.bodyMedium,
+        textInputAction: TextInputAction.search,
+        onSubmitted: (_) => _submitSiteSearch(app),
+        decoration: InputDecoration(
+          isDense: true,
+          hintText: enabled ? '搜索当前站点' : '当前站点不支持搜索',
+          prefixIcon: const Icon(Icons.search_rounded, size: 20),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: 14,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     final app = AppScope.of(context);
     // 关闭台词轮换时停掉定时器，不再产生不必要的定时刷新。
-    _syncQuoteTimer(app.showMovieQuotes);
+    _syncQuoteTimer(
+      app.showMovieQuotes && TickerMode.valuesOf(context).enabled,
+    );
     if (!app.showMovieQuotes || _quotesRequested) return;
     _quotesRequested = true;
     // 先用上次缓存顶上，再异步刷新在线台词库。
@@ -1012,6 +1948,7 @@ class _HeaderState extends State<_Header> {
   @override
   void dispose() {
     _quoteTimer?.cancel();
+    _searchController.dispose();
     super.dispose();
   }
 
@@ -1021,180 +1958,137 @@ class _HeaderState extends State<_Header> {
     final theme = Theme.of(context);
     final quote = _quotes[_quoteIndex];
     final site = app.activeSite;
+    final colors = theme.colorScheme;
+    final metadata = [
+      if (app.showMovieQuotes && app.activeProfile != null)
+        app.activeProfile!.name,
+      if (app.usableSites.length > 1) '${app.usableSites.length} 个可用站点',
+      if (widget.hidden > 0) '已隐藏 ${widget.hidden} 条',
+    ].join(' · ');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // 关掉台词轮换后整条头部收起：LOGO 与档案名都不显示，
-        // 导入按钮下移到「N 个可用站点」那一行，和站点数量齐平。
-        if (app.showMovieQuotes) ...[
-          Row(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(14),
-                child: Image.asset(
-                  'assets/images/app_icon.png',
-                  width: 40,
-                  height: 40,
-                  fit: BoxFit.cover,
-                  filterQuality: FilterQuality.medium,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Tooltip(
-                      message: '点击搜索《${quote.title}》',
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: () => app.requestSearch(quote.searchKeyword),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 1),
-                          child: AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 350),
-                            switchInCurve: Curves.easeOut,
-                            switchOutCurve: Curves.easeIn,
-                            layoutBuilder: (currentChild, previousChildren) =>
-                                Stack(
-                                  alignment: Alignment.centerLeft,
-                                  children: [
-                                    ...previousChildren,
-                                    ?currentChild,
-                                  ],
-                                ),
-                            child: Text(
-                              quote.display,
-                              key: ValueKey(_quoteIndex),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.headlineSmall?.copyWith(
-                                fontSize: 20,
-                                height: 1.3,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    Text(
-                      app.activeProfile?.name ?? '本地优先 · 无账号 · 无遥测',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurface.withValues(
-                          alpha: 0.70,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: '导入配置',
-                onPressed: widget.onImport,
-                icon: const Icon(Icons.add_circle_outline_rounded),
-              ),
-            ],
-          ),
-        ],
-        const SizedBox(height: 14),
         Row(
           children: [
-            // 左侧整组（站点 / 过滤提示 / 站点数）吃掉剩余宽度，
-            // 导入按钮才能真的贴到行尾、和下面那行的筛选按钮同列。
             Expanded(
-              child: Row(
-                children: [
-                  Flexible(
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(999),
-                      onTap: widget.onPickSource,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.primary.withValues(
-                            alpha: 0.14,
-                          ),
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.dns_rounded,
-                              size: 16,
-                              color: theme.colorScheme.primary,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: Text(
-                                site?.displayName ?? '未选择站点',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 12,
-                                  color: theme.colorScheme.primary,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Tooltip(
+                  message: '切换站点',
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: widget.onPickSource,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 48),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  site?.displayName ?? '未选择站点',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.headlineSmall
+                                      ?.copyWith(
+                                        fontSize: widget.isNarrow ? 18 : 19,
+                                        fontWeight: FontWeight.w600,
+                                      ),
                                 ),
                               ),
+                              const SizedBox(width: 4),
+                              Icon(
+                                Icons.expand_more_rounded,
+                                color: colors.onSurfaceVariant,
+                              ),
+                            ],
+                          ),
+                          if (metadata.isNotEmpty &&
+                              (widget.hidden > 0 || app.showMovieQuotes))
+                            Text(
+                              metadata,
+                              maxLines: widget.hidden > 0 ? 2 : 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: colors.onSurfaceVariant,
+                              ),
                             ),
-                            const SizedBox(width: 4),
-                            Icon(
-                              Icons.unfold_more_rounded,
-                              size: 14,
-                              color: theme.colorScheme.primary,
-                            ),
-                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (!widget.isNarrow) ...[
+              const SizedBox(width: 16),
+              SizedBox(width: 280, child: _siteSearchField(app, site)),
+              const SizedBox(width: 8),
+            ] else
+              IconButton(
+                tooltip: _canSearchSite(site) ? '仅搜索当前站点' : '当前站点不支持搜索',
+                onPressed: _canSearchSite(site)
+                    ? (widget.searchExpanded
+                          ? widget.onDismissSearch
+                          : widget.onFocusSearch)
+                    : null,
+                icon: Icon(
+                  widget.searchExpanded
+                      ? Icons.close_rounded
+                      : Icons.search_rounded,
+                ),
+              ),
+            IconButton(
+              tooltip: '推送播放',
+              onPressed: () => showDriveSharePushDialog(context, app),
+              icon: const Icon(Icons.send_rounded, size: 21),
+            ),
+            IconButton(
+              tooltip: '导入配置',
+              onPressed: widget.onImport,
+              icon: const Icon(Icons.add_circle_outline_rounded),
+            ),
+          ],
+        ),
+        if (widget.isNarrow && widget.searchExpanded) ...[
+          const SizedBox(height: 12),
+          _siteSearchField(app, site),
+        ],
+        if (app.showMovieQuotes)
+          Tooltip(
+            message: '点击搜索《${quote.title}》',
+            child: InkWell(
+              onTap: () => app.requestSearch(quote.searchKeyword),
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.format_quote_rounded,
+                      size: 20,
+                      color: AppTheme.accentForeground(colors),
+                    ),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        quote.display,
+                        maxLines: widget.isNarrow ? 2 : 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: colors.onSurfaceVariant,
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  if (widget.hidden > 0) ...[
-                    Icon(
-                      Icons.shield_outlined,
-                      size: 14,
-                      color: theme.colorScheme.primary.withValues(alpha: 0.7),
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '已过滤 ${widget.hidden} 条',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.primary.withValues(alpha: 0.7),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
                   ],
-                  Text(
-                    '${app.usableSites.length} 个可用站点',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurface.withValues(
-                        alpha: 0.65,
-                      ),
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
-            // 台词轮换关掉后导入按钮留在这条站点行，靠右和下面的筛选按钮同列。
-            if (!app.showMovieQuotes) ...[
-              const SizedBox(width: 8),
-              IconButton(
-                tooltip: '导入配置',
-                onPressed: widget.onImport,
-                visualDensity: VisualDensity.compact,
-                constraints: const BoxConstraints.tightFor(
-                  width: 36,
-                  height: 36,
-                ),
-                padding: EdgeInsets.zero,
-                icon: const Icon(Icons.add_circle_outline_rounded, size: 20),
-              ),
-            ],
-          ],
-        ),
+          ),
       ],
     );
   }
@@ -1207,6 +2101,7 @@ class _CategoryBar extends StatelessWidget {
     required this.onSelect,
     required this.onFilter,
     required this.hasFilters,
+    required this.filterCount,
   });
 
   final List<SortClass> classes;
@@ -1214,79 +2109,51 @@ class _CategoryBar extends StatelessWidget {
   final ValueChanged<String?> onSelect;
   final VoidCallback onFilter;
 
-  /// 当前分类是否有筛选条件；没有时筛选按钮常驻但禁用。
+  final int filterCount;
   final bool hasFilters;
 
   @override
   Widget build(BuildContext context) {
     if (classes.isEmpty) return const SizedBox.shrink();
-    final theme = Theme.of(context);
     return SizedBox(
-      height: 40,
+      height: math.max(
+        48,
+        MediaQuery.textScalerOf(context).scale(15) * 1.4 + 16,
+      ),
       child: Row(
         children: [
           Expanded(
-            // 分类条与筛选按钮是两个组件：分类可以横向滚动，筛选固定在右侧。
-            // 桌面端默认只允许触摸/触控板拖动滚动；分类一多，鼠标就拖不到后面的。
             child: ScrollConfiguration(
               behavior: const MouseDragScrollBehavior(),
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 children: [
-                  _Chip(
+                  _CategoryTab(
                     label: '推荐',
                     selected: selected == null,
                     onTap: () => onSelect(null),
-                    color: theme.colorScheme.primary,
                   ),
                   for (final c in classes)
-                    Padding(
-                      padding: const EdgeInsets.only(left: 8),
-                      child: _Chip(
-                        label: c.name,
-                        selected: selected == c.id,
-                        onTap: () => onSelect(c.id),
-                        color: theme.colorScheme.primary,
-                      ),
+                    _CategoryTab(
+                      label: c.name,
+                      selected: selected == c.id,
+                      onTap: () => onSelect(c.id),
                     ),
                 ],
               ),
             ),
           ),
-          const SizedBox(width: 10),
-          _FilterButton(hasFilters: hasFilters, onPressed: onFilter),
+          if (hasFilters)
+            IconButton(
+              tooltip: filterCount == 0 ? '筛选' : '筛选 $filterCount',
+              onPressed: onFilter,
+              icon: Badge(
+                isLabelVisible: filterCount > 0,
+                label: Text('$filterCount'),
+                child: const Icon(Icons.tune_rounded, size: 19),
+              ),
+            ),
         ],
-      ),
-    );
-  }
-}
-
-/// 固定筛选按钮：不参与分类横向滚动，始终停在分类条右侧。
-class _FilterButton extends StatelessWidget {
-  const _FilterButton({required this.hasFilters, required this.onPressed});
-
-  final bool hasFilters;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final enabled = hasFilters;
-    return Tooltip(
-      message: enabled ? '筛选当前分类' : '当前分类没有可用的筛选项',
-      child: ActionChip(
-        avatar: Icon(
-          Icons.tune_rounded,
-          size: 16,
-          color: enabled
-              ? theme.colorScheme.primary
-              : theme.colorScheme.onSurface.withValues(alpha: 0.38),
-        ),
-        label: const Text('筛选'),
-        onPressed: enabled ? onPressed : null,
-        backgroundColor: enabled
-            ? theme.colorScheme.primary.withValues(alpha: 0.1)
-            : null,
       ),
     );
   }
@@ -1322,7 +2189,7 @@ class _PageBar extends StatelessWidget {
     final buttonStyle = OutlinedButton.styleFrom(
       visualDensity: VisualDensity.compact,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
     );
     final totalLabel = pageCount > 0 ? '$pageCount' : '?';
@@ -1420,39 +2287,41 @@ class _PageBar extends StatelessWidget {
   }
 }
 
-class _Chip extends StatelessWidget {
-  const _Chip({
+class _CategoryTab extends StatelessWidget {
+  static EdgeInsets get labelPadding => _compactHome
+      ? const EdgeInsets.symmetric(horizontal: 12)
+      : const EdgeInsets.only(right: 24);
+
+  const _CategoryTab({
     required this.label,
     required this.selected,
     required this.onTap,
-    required this.color,
   });
   final String label;
   final bool selected;
   final VoidCallback onTap;
-  final Color color;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Material(
-      color: selected
-          ? color.withValues(alpha: 0.2)
-          : theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-      borderRadius: BorderRadius.circular(999),
+    final colors = theme.colorScheme;
+    return Semantics(
+      selected: selected,
+      button: true,
       child: InkWell(
-        borderRadius: BorderRadius.circular(999),
         onTap: onTap,
+        borderRadius: _compactHome ? BorderRadius.circular(10) : null,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: selected ? FontWeight.w800 : FontWeight.w500,
-              color: selected
-                  ? color
-                  : theme.colorScheme.onSurface.withValues(alpha: 0.78),
+          padding: labelPadding,
+          child: Center(
+            child: Text(
+              label,
+              maxLines: 1,
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                fontSize: selected ? 20 : 15,
+                color: selected ? colors.onSurface : colors.onSurfaceVariant,
+              ),
             ),
           ),
         ),
@@ -1558,9 +2427,8 @@ class _LoadingBanner extends StatelessWidget {
       color: theme.colorScheme.onSurface.withValues(alpha: 0.72),
       height: 1.5,
     );
-    return GlassPanel(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      borderRadius: 16,
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
       child: Row(
         children: [
           const SizedBox(
@@ -1600,145 +2468,33 @@ class _LoadingBanner extends StatelessWidget {
   }
 }
 
-class _SkeletonGrid extends StatelessWidget {
-  const _SkeletonGrid({required this.gridDelegate});
-
-  final SliverGridDelegate gridDelegate;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = Theme.of(context).colorScheme.surfaceContainerHighest
-        .withValues(alpha: 0.45);
-    return SliverGrid(
-      gridDelegate: gridDelegate,
-      delegate: SliverChildBuilderDelegate(
-        (_, _) => Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: Container(
-                decoration: BoxDecoration(
-                  color: color,
-                  borderRadius: BorderRadius.circular(16),
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Container(height: 12, width: 100, color: color),
-          ],
-        ),
-        childCount: 12,
-      ),
-    );
-  }
-}
-
 class _OnboardingView extends StatelessWidget {
   const _OnboardingView();
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 620),
-          child: GlassPanel(
-            padding: const EdgeInsets.all(30),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 68,
-                  height: 68,
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [
-                        theme.colorScheme.primary,
-                        theme.colorScheme.tertiary,
-                      ],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                    borderRadius: BorderRadius.circular(24),
-                  ),
-                  child: const Icon(
-                    Icons.playlist_play_rounded,
-                    color: Colors.white,
-                    size: 38,
-                  ),
-                ),
-                const SizedBox(height: 22),
-                Text('把你的源带进来', style: theme.textTheme.headlineSmall),
-                const SizedBox(height: 10),
-                Text(
-                  'MisaTV 不内置任何影视源。导入你自己的 TVBox 订阅后，\n即可浏览、搜索与播放。数据只保存在本机。',
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: theme.colorScheme.onSurface.withValues(alpha: 0.74),
-                    height: 1.6,
-                  ),
-                ),
-                const SizedBox(height: 24),
-                FilledButton.icon(
-                  onPressed: () async {
-                    final outcome = await showImportConfigSheet(context);
-                    if (outcome == null || !context.mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          '已导入 ${outcome.report.total} 个站点，'
-                          '${outcome.report.ok} 个可用',
-                        ),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.add_rounded),
-                  label: const Text('导入订阅'),
-                ),
-                const SizedBox(height: 18),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    _Feature(icon: Icons.bolt_rounded, label: '轻量'),
-                    const SizedBox(width: 20),
-                    _Feature(icon: Icons.lock_outline_rounded, label: '本地'),
-                    const SizedBox(width: 20),
-                    _Feature(icon: Icons.devices_rounded, label: '跨平台'),
-                  ],
-                ),
-              ],
-            ),
+    return EmptyState(
+      icon: Icons.video_library_outlined,
+      title: '开始使用 MisaTV',
+      message: 'MisaTV 不内置影视源。导入自己的 TVBox 订阅后即可浏览和搜索，也可以直接推送播放链接。',
+      action: Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 12,
+        runSpacing: 8,
+        children: [
+          FilledButton.icon(
+            onPressed: () => showImportConfigSheet(context),
+            icon: const Icon(Icons.add_rounded),
+            label: const Text('导入订阅'),
           ),
-        ),
+          OutlinedButton.icon(
+            onPressed: () =>
+                showDriveSharePushDialog(context, AppScope.of(context)),
+            icon: const Icon(Icons.send_rounded),
+            label: const Text('推送播放'),
+          ),
+        ],
       ),
-    );
-  }
-}
-
-class _Feature extends StatelessWidget {
-  const _Feature({required this.icon, required this.label});
-  final IconData icon;
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = Theme.of(context).colorScheme.primary;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 16, color: color),
-        const SizedBox(width: 5),
-        Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            color: color,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-      ],
     );
   }
 }

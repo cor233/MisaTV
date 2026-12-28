@@ -1,8 +1,10 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
+import '../widgets/app_title_bar.dart';
 import '../../app.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../spider_action_opener.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/poster_card.dart';
 import 'detail_page.dart';
@@ -74,10 +76,14 @@ class _FolderBrowsePageState extends State<FolderBrowsePage> {
         const {},
       );
       if (!mounted || seq != _seq) return;
-      final filter = app.contentFilter;
+      final restricted = app.contentFilter.active || app.familyRestrictedActive;
       setState(() {
-        _items = filter.active
-            ? result.items.where((item) => !filter.blocksVod(item)).toList()
+        _items = restricted
+            ? result.items
+                  .where(
+                    (item) => app.familyAllowsVod(item, surface: 'recommend'),
+                  )
+                  .toList()
             : result.items;
         _page = result.page > 0 ? result.page : page;
         _pageCount = result.pagecount;
@@ -116,11 +122,13 @@ class _FolderBrowsePageState extends State<FolderBrowsePage> {
     _load(1);
   }
 
-  void _openItem(VodItem item) {
+  Future<void> _openItem(VodItem item) async {
     if (item.isFolder) {
       _enterFolder(item);
       return;
     }
+    if (await tryHandleSpiderAction(context, item)) return;
+    if (!mounted) return;
     Navigator.of(context)
         .push(MaterialPageRoute(builder: (_) => DetailPage(item: item)));
   }
@@ -135,7 +143,7 @@ class _FolderBrowsePageState extends State<FolderBrowsePage> {
         if (!didPop) _back();
       },
       child: Scaffold(
-        appBar: AppBar(
+        appBar: windowPageToolbar(
           leading: IconButton(
             tooltip: _stack.length > 1 ? '返回上一级' : '返回',
             onPressed: _back,

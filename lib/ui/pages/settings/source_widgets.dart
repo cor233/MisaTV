@@ -207,7 +207,9 @@ class _SiteListState extends State<_SiteList> {
     if (_picked.isEmpty) return;
     final targets = [
       for (final profile in widget.app.profiles)
-        if (profile.id != widget.app.activeProfileId && !profile.isLiveOnly)
+        if (profile.id != widget.app.activeProfileId &&
+            !profile.isLiveOnly &&
+            !profile.isLazy)
           profile,
     ];
     if (targets.isEmpty) {
@@ -727,8 +729,6 @@ class _SiteSummary extends StatelessWidget {
         ),
         const SizedBox(width: 8),
         _KindBadge(text: site.kindLabel, ok: app.isSiteUsable(site)),
-        const SizedBox(width: 8),
-        Text('点击展开切换', style: hint),
       ],
     );
   }
@@ -762,12 +762,14 @@ class _LiveSummary extends StatelessWidget {
           ),
         ),
         const SizedBox(width: 8),
-        Text(
-          '${app.activeLiveProfile?.name ?? '本地线路'} · ${app.lives.length} 条',
-          style: hint,
+        Flexible(
+          child: Text(
+            '${app.activeLiveProfile?.name ?? '本地线路'} · ${app.lives.length} 条',
+            style: hint,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
         ),
-        const SizedBox(width: 8),
-        Text('点击展开切换', style: hint),
       ],
     );
   }
@@ -800,41 +802,6 @@ class _PlaySummary extends StatelessWidget {
   }
 }
 
-/// 内容过滤区块折叠时的摘要：开关状态与屏蔽词数量。
-class _ContentFilterSummary extends StatelessWidget {
-  const _ContentFilterSummary({required this.app});
-  final AppState app;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final hint = theme.textTheme.labelSmall?.copyWith(
-      color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
-    );
-    final filter = app.contentFilter;
-    final lock = filter.hasPassword ? ' · 已设置关闭密码' : '';
-    return Row(
-      children: [
-        Text(
-          '${filter.enabled ? 'R18 过滤已开启' : 'R18 过滤已关闭'}$lock',
-          style: theme.textTheme.bodyMedium?.copyWith(
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Flexible(
-          child: Text(
-            '${filter.keywords.length} 个屏蔽词 · 点击展开管理',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: hint,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 /// 主题模式的中文名，设置页的标题栏与折叠摘要共用。
 String _themeModeLabel(ThemeMode mode) => switch (mode) {
   ThemeMode.light => '浅色',
@@ -861,7 +828,7 @@ class _ProfileSummary extends StatelessWidget {
         const SizedBox(width: 8),
         Flexible(
           child: Text(
-            profile.name,
+            profile.isLazy ? '${profile.name}（未加载）' : profile.name,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.bodyMedium?.copyWith(
@@ -871,8 +838,6 @@ class _ProfileSummary extends StatelessWidget {
         ),
         const SizedBox(width: 8),
         Text('${app.vodProfiles.length} 个点播', style: hint),
-        const SizedBox(width: 8),
-        Text('点击展开管理', style: hint),
       ],
     );
   }
@@ -910,7 +875,7 @@ class _AppearanceSummary extends StatelessWidget {
         Flexible(
           child: Text(
             // 首页列数 / 浏览方式已挪到「界面与首页」，这里只描述外观本身。
-            '横条${switch (app.navBarSize) {
+            '${app.navBarPosition.effective.label}导航 · ${switch (app.navBarSize) {
               0 => '紧凑',
               2 => '较大',
               3 => '超大',
@@ -1375,6 +1340,115 @@ class _RowIconButton extends StatelessWidget {
   }
 }
 
+class _DepotGroupTile extends StatelessWidget {
+  const _DepotGroupTile({required this.group, required this.app});
+
+  final ConfigDepotGroup group;
+  final AppState app;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final activeInside = app.activeProfile?.depotId == group.id;
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: activeInside
+              ? theme.colorScheme.primary.withValues(alpha: 0.4)
+              : theme.dividerColor,
+        ),
+      ),
+      child: ExpansionTile(
+        initiallyExpanded: activeInside,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        collapsedShape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        leading: Icon(
+          Icons.account_tree_rounded,
+          color: theme.colorScheme.primary,
+        ),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(
+                group.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            if (group.url.isNotEmpty)
+              _RowIconButton(
+                icon: Icons.refresh_rounded,
+                tooltip: '刷新仓库列表',
+                onPressed: () => _refresh(context),
+              ),
+            _RowIconButton(
+              icon: Icons.delete_outline_rounded,
+              tooltip: '删除多仓',
+              onPressed: () => _delete(context),
+            ),
+          ],
+        ),
+        subtitle: Text(
+          '${group.children.length} 个子仓 · ${group.loadedCount} 已加载'
+          '${activeInside ? ' · 当前子仓在此' : ''}',
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurface.withValues(alpha: 0.66),
+          ),
+        ),
+        children: [
+          for (final child in group.children)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: _ProfileTile(profile: child, app: app),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _refresh(BuildContext context) async {
+    try {
+      final outcome = await app.refreshDepot(group.id);
+      if (!context.mounted) return;
+      _settingsSnack(
+        context,
+        outcome.profile.isLazy
+            ? '已刷新多仓「${group.name}」：正在后台加载「${outcome.profile.name}」'
+            : '已刷新多仓「${group.name}」：当前子仓 ${outcome.profile.name}',
+      );
+    } catch (e) {
+      if (context.mounted) _settingsSnack(context, '刷新多仓失败：$e');
+    }
+  }
+
+  Future<void> _delete(BuildContext context) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('删除多仓「${group.name}」？'),
+        content: Text('将删除本机保存的 ${group.children.length} 个子仓档案，不影响源站。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await app.removeDepot(group.id);
+  }
+}
+
 class _ProfileTile extends StatelessWidget {
   const _ProfileTile({
     required this.profile,
@@ -1398,7 +1472,7 @@ class _ProfileTile extends StatelessWidget {
       borderRadius: BorderRadius.circular(14),
       onTap: asLive
           ? () => app.setActiveLiveProfile(profile.id)
-          : () => app.activateProfile(profile.id),
+          : () => activateProfileWithFeedback(context, profile.id),
       child: Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
@@ -1431,6 +1505,8 @@ class _ProfileTile extends StatelessWidget {
                   Text(
                     asLive
                         ? '${profile.liveCount} 个直播源 · 只切换直播，不影响点播'
+                        : profile.isLazy
+                        ? '未加载 · 切换时拉取，不会合并其它子仓'
                         : '${profile.siteCount} 站点 · ${profile.liveCount} 直播 · '
                               '${profile.report.ok} 可用${profile.report.degraded > 0 ? ' / ${profile.report.degraded} 降级' : ''}',
                     style: theme.textTheme.labelSmall?.copyWith(
@@ -1465,13 +1541,13 @@ class _ProfileTile extends StatelessWidget {
             if (profile.url.startsWith('http'))
               _RowIconButton(
                 icon: Icons.refresh_rounded,
-                tooltip: '刷新订阅',
+                tooltip: profile.isLazy ? '加载子仓' : '刷新订阅',
                 onPressed: () => _refresh(context),
               ),
             _RowIconButton(
               icon: Icons.edit_outlined,
-              tooltip: '重命名',
-              onPressed: () => _rename(context),
+              tooltip: '重命名 / 修改地址',
+              onPressed: () => _edit(context),
             ),
             IconButton(
               tooltip: '删除配置',
@@ -1507,13 +1583,59 @@ class _ProfileTile extends StatelessWidget {
     );
   }
 
-  Future<void> _rename(BuildContext context) async {
-    final name = await showDialog<String>(
+  Future<void> _edit(BuildContext context) async {
+    final result = await showDialog<_ProfileEditResult>(
       context: context,
-      builder: (_) => _RenameDialog(initial: profile.name),
+      builder: (_) => _ProfileEditDialog(profile: profile),
     );
-    if (name == null) return;
-    await app.renameProfile(profile.id, name);
+    if (result == null) return;
+    if (!context.mounted) return;
+    final urlChanged = result.url.trim() != profile.url.trim();
+    final active = asLive
+        ? app.activeLiveProfileId == profile.id
+        : app.activeProfileId == profile.id;
+    if (urlChanged && active) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('按新地址刷新当前订阅？'),
+          content: Text(
+            '「${profile.name}」正在使用中。保存后会立即按新地址重新拉取内容；'
+            '失败时保留原地址与原内容。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('继续'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    try {
+      final outcome = await app.updateProfile(
+        profile.id,
+        name: result.name,
+        url: result.url,
+        activate: active,
+      );
+      if (!context.mounted) return;
+      _settingsSnack(
+        context,
+        outcome == null
+            ? '已保存「${result.name}」'
+            : asLive
+            ? '已按新地址刷新「${outcome.profile.name}」：${outcome.profile.liveCount} 路直播'
+            : '已按新地址刷新「${outcome.profile.name}」：${outcome.profile.siteCount} 个站点',
+      );
+    } catch (e) {
+      if (context.mounted) _settingsSnack(context, '保存失败：$e');
+    }
   }
 
   Future<void> _refresh(BuildContext context) async {
@@ -1551,45 +1673,119 @@ String _dateLabel(DateTime time) {
       '${local.minute.toString().padLeft(2, '0')}';
 }
 
-/// 重命名订阅档案。控制器由 State 持有，避免弹窗退场动画还在读它时被提前 dispose。
-class _RenameDialog extends StatefulWidget {
-  const _RenameDialog({required this.initial});
-  final String initial;
+/// 编辑订阅档案的返回值。
+class _ProfileEditResult {
+  const _ProfileEditResult({required this.name, required this.url});
 
-  @override
-  State<_RenameDialog> createState() => _RenameDialogState();
+  final String name;
+  final String url;
 }
 
-class _RenameDialogState extends State<_RenameDialog> {
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initial,
+/// 编辑订阅档案：名称 + 订阅地址。
+///
+/// 控制器由 State 持有，避免弹窗退场动画还在读它时被提前 dispose。
+class _ProfileEditDialog extends StatefulWidget {
+  const _ProfileEditDialog({required this.profile});
+
+  final ConfigProfile profile;
+
+  @override
+  State<_ProfileEditDialog> createState() => _ProfileEditDialogState();
+}
+
+class _ProfileEditDialogState extends State<_ProfileEditDialog> {
+  late final TextEditingController _name = TextEditingController(
+    text: widget.profile.name,
   );
+  late final TextEditingController _url = TextEditingController(
+    text: widget.profile.url,
+  );
+  String? _error;
+
+  /// 只有「已有链接」且不是多仓子仓的档案才能改地址。
+  bool get _canEditUrl =>
+      widget.profile.url.trim().isNotEmpty && !widget.profile.isDepotChild;
+
+  String get _urlHint {
+    if (widget.profile.url.trim().isEmpty) {
+      return '本地导入的配置没有订阅地址，只能修改名称';
+    }
+    if (widget.profile.isDepotChild) {
+      return '多仓子仓的地址由仓库列表决定，不能单独修改';
+    }
+    return '保存后会立即按新地址刷新订阅；失败时保留原地址与原内容';
+  }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _name.dispose();
+    _url.dispose();
     super.dispose();
+  }
+
+  void _save() {
+    final name = _name.text.trim();
+    final url = _canEditUrl ? _url.text.trim() : widget.profile.url.trim();
+    if (_canEditUrl) {
+      if (url.isEmpty) {
+        setState(() => _error = '订阅地址不能为空');
+        return;
+      }
+      if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(url)) {
+        setState(() => _error = '订阅地址必须以 http:// 或 https:// 开头');
+        return;
+      }
+    }
+    Navigator.of(context).pop(
+      _ProfileEditResult(
+        name: name.isEmpty ? widget.profile.name : name,
+        url: url,
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('重命名订阅配置'),
-      content: TextField(
-        controller: _controller,
-        autofocus: true,
-        decoration: const InputDecoration(labelText: '名称'),
-        onSubmitted: (value) => Navigator.of(context).pop(value),
+      title: const Text('编辑订阅配置'),
+      content: SizedBox(
+        width: 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _name,
+              autofocus: true,
+              decoration: const InputDecoration(labelText: '名称'),
+              textInputAction: TextInputAction.next,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _url,
+              enabled: _canEditUrl,
+              decoration: InputDecoration(
+                labelText: '订阅地址',
+                errorText: _error,
+                helperText: _urlHint,
+                helperMaxLines: 2,
+              ),
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              enableSuggestions: false,
+              minLines: 1,
+              maxLines: 3,
+              onSubmitted: (_) => _save(),
+            ),
+          ],
+        ),
       ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
-        FilledButton(
-          onPressed: () => Navigator.of(context).pop(_controller.text),
-          child: const Text('保存'),
-        ),
+        FilledButton(onPressed: _save, child: const Text('保存')),
       ],
     );
   }
@@ -1637,26 +1833,7 @@ class _SiteRow extends StatelessWidget {
               Checkbox(value: selected, onChanged: (_) => onSelect?.call()),
               const SizedBox(width: 2),
             ],
-            Container(
-              width: 34,
-              height: 34,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: theme.colorScheme.primary.withValues(
-                  alpha: usable ? 0.12 : 0.05,
-                ),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Text(
-                site.displayName.characters.first,
-                style: TextStyle(
-                  fontWeight: FontWeight.w800,
-                  color: usable
-                      ? theme.colorScheme.primary
-                      : theme.disabledColor,
-                ),
-              ),
-            ),
+            if (!selecting) SiteFavoriteButton(site: site),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -1949,7 +2126,9 @@ class _KindBadge extends StatelessWidget {
         style: TextStyle(
           fontSize: 9,
           fontWeight: FontWeight.w700,
-          color: ok ? theme.colorScheme.primary : theme.colorScheme.error,
+          color: ok
+              ? AppTheme.accentForeground(theme.colorScheme)
+              : theme.colorScheme.error,
         ),
       ),
     );

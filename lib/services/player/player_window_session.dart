@@ -17,8 +17,14 @@ class VodWindowSession {
     required this.episodeIndex,
     required this.episodes,
     this.initialPlay,
+    this.initialFromEpisode = false,
     this.startPositionMs = 0,
     this.ephemeral = false,
+    this.loadFullDetail = false,
+    this.historyEpisodeIndex,
+    this.viewerId,
+    this.viewerSessionId,
+    this.versionId,
   });
 
   final VodDetail detail;
@@ -27,45 +33,86 @@ class VodWindowSession {
   final int episodeIndex;
   final List<Episode> episodes;
   final PlayResult? initialPlay;
+
+  /// 主窗口预取了原始剧集地址，历史中仍需保留该地址以便下次重新取链。
+  final bool initialFromEpisode;
   final int startPositionMs;
   final bool ephemeral;
+
+  /// 主窗口传入的可信剪辑版本（null = 未知）。
+  final String? versionId;
+
+  /// 快速起播会话只有当前一集，子窗口启动后自行补全完整选集。
+  final bool loadFullDetail;
+  final int? historyEpisodeIndex;
+
+  /// 主窗口在载荷生成时绑定的成员/会话：子窗口晚启动或主窗口切换成员后
+  /// 仍按打开时的归属记录进度。
+  final String? viewerId;
+  final String? viewerSessionId;
 
   Map<String, dynamic> toJson() => {
     'detail': detail.toJson(),
     'site': site.toJson(),
     'flag': flag,
     'episodeIndex': episodeIndex,
+    if (initialFromEpisode) 'initialFromEpisode': true,
     'episodes': episodes.map((e) => e.toJson()).toList(),
-    'initialPlay': initialPlay?.toJson(),
+    'initialPlay': initialPlay == null
+        ? null
+        : {
+            ...initialPlay!.toJson(includeAlternatives: true),
+            // 仅传给独立播放器，带服务端鉴权或本地权限回调的字幕必须由原入口重新解析。
+            if (initialPlay!.sidecars.isNotEmpty)
+              'subs': [
+                for (final item in initialPlay!.sidecars)
+                  if (item.allowed == null &&
+                      item.headers.isEmpty &&
+                      ['http', 'https'].contains(item.uri.scheme))
+                    {'name': item.name, 'url': item.uri.toString()},
+              ],
+          },
     'startPositionMs': startPositionMs,
     'ephemeral': ephemeral,
+    'loadFullDetail': loadFullDetail,
+    if (historyEpisodeIndex != null) 'historyEpisodeIndex': historyEpisodeIndex,
+    if (viewerId != null) 'viewerId': viewerId,
+    if (viewerSessionId != null) 'viewerSessionId': viewerSessionId,
+    if (versionId != null) 'versionId': versionId,
   };
 
-  factory VodWindowSession.fromJson(Map<String, dynamic> json) =>
-      VodWindowSession(
-        detail: VodDetail.fromJson(
-          Map<String, dynamic>.from(json['detail'] as Map? ?? const {}),
-        ),
-        site: SourceBean.fromJson(
-          Map<String, dynamic>.from(json['site'] as Map? ?? const {}),
-        ),
-        flag: (json['flag'] ?? '').toString(),
-        episodeIndex: (json['episodeIndex'] as num?)?.toInt() ?? 0,
-        episodes: [
-          for (final item
-              in (json['episodes'] is List
-                  ? json['episodes'] as List
-                  : const []))
-            if (item is Map) Episode.fromJson(Map<String, dynamic>.from(item)),
-        ],
-        initialPlay: json['initialPlay'] is Map
-            ? PlayResult.fromJson(
-                Map<String, dynamic>.from(json['initialPlay'] as Map),
-              )
-            : null,
-        startPositionMs: (json['startPositionMs'] as num?)?.toInt() ?? 0,
-        ephemeral: (json['ephemeral'] as bool?) ?? false,
-      );
+  factory VodWindowSession.fromJson(
+    Map<String, dynamic> json,
+  ) => VodWindowSession(
+    detail: VodDetail.fromJson(
+      Map<String, dynamic>.from(json['detail'] as Map? ?? const {}),
+    ),
+    site: SourceBean.fromJson(
+      Map<String, dynamic>.from(json['site'] as Map? ?? const {}),
+    ),
+    flag: (json['flag'] ?? '').toString(),
+    episodeIndex: (json['episodeIndex'] as num?)?.toInt() ?? 0,
+    initialFromEpisode: json['initialFromEpisode'] == true,
+    episodes: [
+      for (final item
+          in (json['episodes'] is List ? json['episodes'] as List : const []))
+        if (item is Map) Episode.fromJson(Map<String, dynamic>.from(item)),
+    ],
+    initialPlay: json['initialPlay'] is Map
+        ? PlayResult.fromJson(
+            Map<String, dynamic>.from(json['initialPlay'] as Map),
+          )
+        : null,
+    startPositionMs: (json['startPositionMs'] as num?)?.toInt() ?? 0,
+    ephemeral: (json['ephemeral'] as bool?) ?? false,
+    loadFullDetail: (json['loadFullDetail'] as bool?) ?? false,
+    historyEpisodeIndex: (json['historyEpisodeIndex'] as num?)?.toInt(),
+    viewerId: json['viewerId'] is String ? json['viewerId'] as String : null,
+    viewerSessionId: json['viewerSessionId'] is String
+        ? json['viewerSessionId'] as String
+        : null,
+    versionId: json['versionId'] is String ? json['versionId'] as String : null,
+  );
 }
 
 /// 交给独立播放器窗口的一次直播会话快照。

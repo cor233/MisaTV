@@ -11,10 +11,14 @@
 
 .PARAMETER Force
     忽略已有产物，全部重建。
+
+.PARAMETER PyIndexUrl
+    Python wheel 索引；默认阿里云镜像，可用 https://pypi.org/simple/ 切换官方源。
 #>
 param(
     [string]$Root = "",
     [string]$CacheDir = "",
+    [string]$PyIndexUrl = "https://mirrors.aliyun.com/pypi/simple/",
     [switch]$Force
 )
 
@@ -67,13 +71,20 @@ function Expand-Zip([string]$Zip, [string]$Dest) {
 }
 
 # ---------------------------------------------------------------- JRE (jlink)
+# A full JDK is required on every packaging run, even when the JRE is cached.
+$JdkStage = Join-Path $CacheDir "jdk"
+$Javac = Get-ChildItem -Path $JdkStage -Filter "javac.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $Javac) {
+    $JdkZip = Get-Cached $JdkUrl "jdk17.zip"
+    Expand-Zip $JdkZip $JdkStage
+    $Javac = Get-ChildItem -Path $JdkStage -Filter "javac.exe" -Recurse | Select-Object -First 1
+}
+if (-not $Javac) { throw "javac.exe not found in JDK" }
+$JdkHome = Split-Path $Javac.DirectoryName -Parent
 $JreDir = Join-Path $Runtime "jre"
 if ($Force -or -not (Test-Path (Join-Path $JreDir "bin/java.exe"))) {
-    $JdkZip = Get-Cached $JdkUrl "jdk17.zip"
-    $JdkStage = Join-Path $CacheDir "jdk"
-    if (-not (Test-Path $JdkStage)) { Expand-Zip $JdkZip $JdkStage }
-    $JLink = (Get-ChildItem -Path $JdkStage -Filter "jlink.exe" -Recurse | Select-Object -First 1).FullName
-    if (-not $JLink) { throw "jlink.exe not found in JDK" }
+    $JLink = Join-Path $JdkHome "bin/jlink.exe"
+    if (-not (Test-Path -LiteralPath $JLink)) { throw "jlink.exe not found in JDK" }
 
     # 模块清单的取舍（每条都曾造成过「静默失效」，不是拍脑袋）：
     #   jdk.crypto.ec —— ECDHE 密钥交换。缺了 HTTPS 大面积握手失败，上游返回空，
@@ -140,16 +151,46 @@ if ($Force -or -not (Test-Path (Join-Path $PyDir "python.exe"))) {
     $PyZip = Get-Cached $PyEmbedUrl "python-embed.zip"
     Expand-Zip $PyZip $PyDir
     if (-not (Test-Path (Join-Path $PyDir "python.exe"))) { throw "python.exe 缺失" }
-    # embeddable 包默认不加载 site-packages，补一个 ._pth 让随包依赖能被 import。
-    $pth = Get-ChildItem -Path $PyDir -Filter "python*._pth" | Select-Object -First 1
-    if ($pth) {
-        $lines = Get-Content $pth.FullName
-        if ($lines -notcontains "Lib\site-packages") {
-            ($lines + @("Lib\site-packages", "import site")) | Set-Content $pth.FullName -Encoding ascii
-        }
-    }
-    Write-Host "[+] Python $PyVersion 就绪（未裁剪）" -ForegroundColor Green
-} else { Write-Host "[=] Python 已存在，跳过" -ForegroundColor DarkGray }
+    Write-Host "[+] Python $PyVersion 解释器就绪（未裁剪）" -ForegroundColor Green
+} else { Write-Host "[=] Python 解释器已存在，跳过" -ForegroundColor DarkGray }
+
+# embeddable 包默认不加载 site-packages，补一个 ._pth 让随包依赖能被 import。
+$pth = Get-ChildItem -Path $PyDir -Filter "python*._pth" | Select-Object -First 1
+if (-not $pth) { throw "Python ._pth 缺失" }
+$lines = Get-Content $pth.FullName
+if ($lines -notcontains "Lib\site-packages") {
+    ($lines + @("Lib\site-packages", "import site")) | Set-Content $pth.FullName -Encoding ascii
+}
+
+# 依赖也在构建期装进随包 Python，避免首次使用 PY 蜘蛛时再访问 PyPI。
+# pywasm 锁 0.4.8：1.x 起会拖入 numpy，且 execution API 与现有 keygen 脚本不兼容。
+$PyPackages = @(
+    "requests", "urllib3", "certifi", "charset-normalizer", "idna",
+    "lxml", "beautifulsoup4", "soupsieve", "pycryptodome", "pyquery",
+    "cssselect", "chardet", "requests-toolbelt", "typing-extensions",
+    "websocket-client", "pywasm==0.4.8"
+)
+$SitePackages = Join-Path $PyDir "Lib\site-packages"
+$PyLibsMarker = Join-Path $SitePackages ".kniephos-libs-v2"
+if ($Force -or -not (Test-Path $PyLibsMarker) -or -not (Test-Path (Join-Path $SitePackages "requests\__init__.py"))) {
+    if (Test-Path $SitePackages) { Remove-Item -Recurse -Force $SitePackages }
+    New-Item -ItemType Directory -Force -Path $SitePackages | Out-Null
+    $env:PIP_CACHE_DIR = Join-Path $CacheDir "pip"
+    Write-Host "[*] 安装随包 Python 依赖…" -ForegroundColor Cyan
+    python -m pip install --disable-pip-version-check --no-input --no-compile `
+        --index-url $PyIndexUrl --timeout 120 --retries 3 `
+        --target $SitePackages --platform win_amd64 --python-version 3.11 `
+        --implementation cp --abi cp311 --only-binary=:all: @PyPackages
+    if ($LASTEXITCODE -ne 0) { throw "Python 依赖安装失败" }
+    Set-Content $PyLibsMarker "bundled-by-kniephos" -Encoding ascii
+    Set-Content (Join-Path $SitePackages ".kniephos-wheel-pywasm-0.4.8") "0.4.8" -Encoding ascii
+} else { Write-Host "[=] Python 依赖已存在，跳过" -ForegroundColor DarkGray }
+
+# 用随包解释器做真实 import 冒烟：缺 wheel / ABI / ._pth 配置都会让 CI 直接失败。
+$imports = "requests,urllib3,certifi,charset_normalizer,idna,lxml,bs4,soupsieve,Crypto,pyquery,cssselect,chardet,requests_toolbelt,typing_extensions,websocket,pywasm"
+& (Join-Path $PyDir "python.exe") -B -c "import $imports; print('Python runtime imports OK')"
+if ($LASTEXITCODE -ne 0) { throw "随包 Python 依赖 import 冒烟失败" }
+Write-Host "[+] Python $PyVersion + 依赖就绪" -ForegroundColor Green
 
 
 # ------------------------------------------------------- unidbg（原样随包）
@@ -192,6 +233,39 @@ foreach ($rel in $UnidbgJars) {
 }
 Write-Host "[+] unidbg 就绪（未裁剪）" -ForegroundColor Green
 
+# ---------------------------------------------------------------- Node.js
+# CatVodOpen 的 dist/index.js 是 Node/esbuild bundle，QuickJS 无法执行。
+# Windows 正式包随包携带 node.exe，避免用户为了一个猫源再单独安装运行时。
+$NodeVersion = "22.22.2"
+$NodeDir = Join-Path $Runtime "node"
+if ($Force -or -not (Test-Path (Join-Path $NodeDir "node.exe"))) {
+    $NodeZip = Get-Cached "https://nodejs.org/dist/v$NodeVersion/node-v$NodeVersion-win-x64.zip" "node-v$NodeVersion-win-x64.zip"
+    $NodeStage = Join-Path $CacheDir "node-v$NodeVersion-win-x64"
+    Expand-Zip $NodeZip $NodeStage
+    $NodeExe = Get-ChildItem -Path $NodeStage -Filter "node.exe" -Recurse | Select-Object -First 1
+    $NodeLicense = Get-ChildItem -Path $NodeStage -Filter "LICENSE" -Recurse | Select-Object -First 1
+    if (-not $NodeExe -or -not $NodeLicense) { throw "Node.js 发行包缺少 node.exe 或 LICENSE" }
+    if (Test-Path $NodeDir) { Remove-Item -Recurse -Force $NodeDir }
+    New-Item -ItemType Directory -Force -Path $NodeDir | Out-Null
+    Copy-Item $NodeExe.FullName (Join-Path $NodeDir "node.exe") -Force
+    Copy-Item $NodeLicense.FullName (Join-Path $NodeDir "LICENSE") -Force
+    Write-Host "[+] Node.js $NodeVersion 解释器就绪" -ForegroundColor Green
+} else { Write-Host "[=] Node.js 已存在，跳过" -ForegroundColor DarkGray }
+& (Join-Path $NodeDir "node.exe") --version
+if ($LASTEXITCODE -ne 0) { throw "随包 Node.js 冒烟失败" }
+
+# 从当前源码重建，不复用缓存中的旧 JAR。必须在 Flutter 构建前完成，
+# 这样内置 assets 和 exe 旁的 runtime/shims 都使用同一份字节。
+& (Join-Path $PSScriptRoot "build_windows_jvm_shims.ps1") -Root $Root -JdkHome $JdkHome
+# 桌面取流从 exe 旁的 runtime/shims 加载宿主，覆盖运行时缓存中的旧 JAR。
+$ShimDir = Join-Path $Runtime "shims"
+New-Item -ItemType Directory -Force -Path $ShimDir | Out-Null
+foreach ($name in @("spider-host.jar", "stubs.jar", "prefs-shim.jar", "shell-shim.jar")) {
+    $jar = Join-Path $Root "assets/jvm/$name"
+    if (-not (Test-Path -LiteralPath $jar -PathType Leaf)) { throw "缺少 JVM 兼容层：$jar" }
+    Copy-Item -LiteralPath $jar -Destination $ShimDir -Force
+}
+
 # ------------------------------------------------------------------ 清单
 $count = 0; $bytes = 0
 Get-ChildItem -Path $Runtime -Recurse -File | ForEach-Object { $count++; $bytes += $_.Length }
@@ -199,6 +273,8 @@ $manifest = [ordered]@{
     jre = "temurin-jdk17.0.2-jlink"
     dex2jar = "dex-tools-v2.4"
     python = $PyVersion
+    node = $NodeVersion
+    pythonWheels = @($PyPackages)
     files = $count
     bytes = $bytes
 }

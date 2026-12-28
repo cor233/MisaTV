@@ -1,6 +1,6 @@
 name: Build Android TV APK
 
-# TV 精简版：只发沉浸观影界面，砍掉常规 UI / 一起看 / DLNA / 外部播放器，
+# TV 精简版：只发沉浸观影界面，砍掉常规 UI / 一起看 / 外部播放器，
 # 并剔除安卓上无读取者的资源（assets/jvm、assets/aria2）与多余字体。
 #
 # 与 build-android.yml 的关系：
@@ -11,6 +11,11 @@ name: Build Android TV APK
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: 'Upload to the release or draft for this tag (leave blank for artifacts only)'
+        type: string
+        required: false
+        default: ''
       shell_jars:
         description: 'Restore optional assets/jvm/shell-real/*.jar from the SHELL_REAL_JARS_B64 secret'
         type: boolean
@@ -26,10 +31,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test TV release selection and ABI checks
+        run: python3 -m unittest discover -s test -p test_tv_apk.py
+      - id: targets
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          EXISTING: ${{ github.event_name == 'release' && toJSON(github.event.release.assets.*.name) || '[]' }}
+        run: python3 tool/tv_apk.py plan >> "$GITHUB_OUTPUT"
+
   build-tv:
-    name: Build MisaTV TV APK
+    needs: plan
+    if: needs.plan.outputs.targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.targets) }}
+    name: Build MisaTV TV APK (${{ matrix.abi }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      APK_NAME: ${{ matrix.filename }}
     steps:
       - uses: actions/checkout@v4
 
@@ -39,11 +68,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Python 3.12
-        # TV 版保留 Python 蜘蛛，Chaquopy 的 buildPython 要求 3.12。
+      - name: Set up Python ${{ matrix.python }}
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -57,6 +85,19 @@ jobs:
       - name: Accept Android licenses
         run: yes | flutter doctor --android-licenses || true
 
+      - name: Install pinned NDK and CMake for curl runtime
+        # ADR 003 §16：TV 端同样会执行 type=3 JS 源，curl 运行时放 main 源集，
+        # full/tv 共用。需要固定 NDK 28.2.13676358 与 SDK CMake 3.22.1。
+        run: |
+          sdkmanager="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$sdkmanager" "ndk;28.2.13676358" "cmake;3.22.1"
+
+      - name: Build and stage Android curl for this TV ABI
+        # 必须在 pub get / flutter build 前就位：pubspec 声明了
+        # assets/curl_runtime/，且 CA/许可证/manifest 要在构建时打进 APK。
+        run: python3 tool/prepare_android_curl.py --abi "${{ matrix.abi }}"
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -64,13 +105,18 @@ jobs:
         run: flutter analyze --no-fatal-infos || true
 
       - name: Decode Android release keystore
+        id: signing
         # 与全功能版共用同一个 keystore：TV 版是独立包名，但签名一致，
         # 以后若要改名/合并也不会出现「签名冲突」。
+        # 仅 fork 手动构建无标签验证包且缺 secret 时与全功能版一致降级为 debug 签名（ADR 003 §16.15）。
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_FORK: ${{ github.event.repository.fork }}
         run: |
           missing=""
           [ -z "$KEYSTORE_B64" ]  && missing="$missing ANDROID_KEYSTORE_BASE64"
@@ -78,8 +124,14 @@ jobs:
           [ -z "$KEY_ALIAS" ]      && missing="$missing ANDROID_KEY_ALIAS"
           [ -z "$KEY_PASSWORD" ]   && missing="$missing ANDROID_KEY_PASSWORD"
           if [ -n "$missing" ]; then
-            echo "::error::缺少签名 secret:$missing"
-            exit 1
+            if [ "$IS_FORK" != "true" ] || [ "$EVENT_NAME" != "workflow_dispatch" ] || [ -n "$RELEASE_TAG" ]; then
+              echo "::error::缺少正式签名配置，仅允许 fork 手动构建无标签验证包：$missing"
+              exit 1
+            fi
+            echo "::warning::缺少签名 secret:$missing，降级为 debug 签名（仅限真机验证，不可发布）"
+            echo "MISA_ALLOW_DEBUG_SIGNING=true" >> "$GITHUB_ENV"
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           dest="$RUNNER_TEMP/release.jks"
           printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$dest"
@@ -94,6 +146,7 @@ jobs:
             echo "ANDROID_KEY_ALIAS=$KEY_ALIAS"
             echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD"
           } >> "$GITHUB_ENV"
+          echo "mode=release" >> "$GITHUB_OUTPUT"
 
       - name: Trim fonts for TV
         # TV 版只保留 MiSans-Regular：远看分辨不出字重，省约 26 MB。
@@ -106,15 +159,27 @@ jobs:
         # 避免 workflow 里内联 heredoc 与 YAML 缩进互相干扰（已踩过一次）。
         run: python3 tool/trim_fonts_for_tv.py
 
+      - name: Trim JVM / aria2 assets for TV
+        # assets/jvm（桌面 shim jar）与 assets/aria2（Windows aria2c.exe）在安卓上
+        # 没有任何读取者。build.gradle.kts 的 resources.excludes 在 AGP 9.1 上实测
+        # 已不再生效（TV APK 里仍能列到这些文件），所以改在 pubspec 层剔除：
+        # Flutter 只把 pubspec 声明过的目录打进 APK。
+        run: python3 tool/trim_assets_for_tv.py
+
       - name: Build TV release APK
         # MISA_TV=true 让 Dart 侧走 TV 分支：
         #   · AppShell 强制 ImmersiveShell（不编译常规页面路径）
-        #   · 播放器不显示一起看 / DLNA 入口
+        #   · 播放器不显示一起看入口
         run: |
           # 上一步改过 pubspec（字体声明），先刷新依赖再构建。
           # flutter build 默认也会跑 pub get，这里显式写一次让意图更明确，
           # 也避免某些 Flutter 版本缓存了旧的 asset 清单。
           flutter pub get
+          # 与全功能版一致，AGP 9.1 已移除旧的默认 ProGuard 文件。
+          # 只修改 runner 上插件本身的 Gradle 配置，跳过 example 工程。
+          for f in "${PUB_CACHE:-$HOME/.pub-cache}"/hosted/*/flutter_inappwebview_android-*/android/build.gradle; do
+            sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g' "$f"
+          done
           # --target lib/main_tv.dart 是体积优化的关键：
           # 它只 import ui/shell/tv_shell.dart，不碰 app_shell.dart，
           # 于是六个常规页面（约 7600 行）不进编译单元。
@@ -128,7 +193,7 @@ jobs:
             if flutter build apk --release \
                  --flavor tv \
                  --target lib/main_tv.dart \
-                 --target-platform android-arm64 \
+                 --target-platform "${{ matrix.platform }}" \
                  --dart-define=MISA_TV=true; then
               echo "构建成功（第 $attempt 次）"
               exit 0
@@ -162,11 +227,28 @@ jobs:
           [ -n "$APKSIGNER_CMD" ] || { echo "::error::未找到 apksigner"; exit 1; }
           info=$(eval "$APKSIGNER_CMD verify --print-certs '$apk'" 2>&1)
           echo "$info"
-          if echo "$info" | grep -qi "Android Debug"; then
-            echo "::error::APK 是 debug 签名"
-            exit 1
+          # Android 9 安装校验，另检查最终合并清单，不能仅凭 APK 文件名判定兼容。
+          eval "$APKSIGNER_CMD verify --min-sdk-version 28 --max-sdk-version 28 --verbose '$apk'"
+          "$bt/zipalign" -c 4 "$apk"
+          "$bt/aapt2" dump badging "$apk" | python3 tool/tv_apk.py badging
+          if [ "${{ steps.signing.outputs.mode }}" = "debug" ]; then
+            if ! echo "$info" | grep -qi "Android Debug"; then
+              echo "::error::降级模式要求 debug 签名，但 apksigner 未看到 Android Debug 证书"
+              exit 1
+            fi
+            echo "签名校验通过（debug 签名，仅限真机验证，不可发布）"
+          else
+            if echo "$info" | grep -qi "Android Debug"; then
+              echo "::error::APK 是 debug 签名"
+              exit 1
+            fi
+            echo "签名校验通过"
           fi
-          echo "签名校验通过"
+
+      - name: Verify TV native libraries
+        run: |
+          python3 tool/tv_apk.py verify "${{ matrix.abi }}" \
+            build/app/outputs/flutter-apk/app-tv-release.apk
 
       - name: Report APK size
         run: |
@@ -179,7 +261,8 @@ jobs:
         # 断言裁剪生效：安卓端不需要这些，打进去就是浪费。
         run: |
           apk=build/app/outputs/flutter-apk/app-tv-release.apk
-          bad=$(unzip -l "$apk" | awk '{print $4}' | grep -E '^assets/(jvm|aria2)/' || true)
+          # Flutter 把资源放在 assets/flutter_assets/assets/ 下；不能只匹配 APK 根部的 assets/。
+          bad=$(unzip -Z1 "$apk" | grep -E '(^|/)assets/(jvm|aria2)/' || true)
           if [ -n "$bad" ]; then
             echo "$bad"
             echo "::error::APK 里仍有 assets/jvm 或 assets/aria2"
@@ -187,26 +270,83 @@ jobs:
           fi
           echo "裁剪校验通过（无 jvm / aria2 资源）"
 
-      - name: Rename APK
+      - name: Verify bundled Android curl runtime
+        # ADR 003：TV 包也必须带 main 源集的 libcurl.so 与 curl_runtime 资产。
+        # 只校验 ELF 和 ZIP 条目，不在构建机运行 Android 程序。
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
+          apk=build/app/outputs/flutter-apk/app-tv-release.apk
+          work=$(mktemp -d)
+          unzip -o -q "$apk" \
+            "lib/$ABI/libcurl.so" \
+            'assets/flutter_assets/assets/curl_runtime/*' -d "$work"
+          so="$work/lib/$ABI/libcurl.so"
+          test -f "$so" || { echo "::error::TV APK 缺少 lib/$ABI/libcurl.so"; exit 1; }
+          python3 - "$so" "$ABI" <<'PY'
+          import sys
+          from pathlib import Path
+          from tool.prepare_android_curl import inspect_elf
+          print(inspect_elf(Path(sys.argv[1]), sys.argv[2]))
+          PY
+          # ADR 003 §16.8：DT_NEEDED 白名单（只允许 Android 系统自带库）。
+          needed_list="$(readelf -d "$so" | awk -F'[][]' '/NEEDED/ {print $2}')"
+          echo "TV DT_NEEDED: ${needed_list}"
+          test -n "$needed_list" || { echo "::error::TV APK readelf 未解析到 DT_NEEDED（解析失败或产物异常）"; exit 1; }
+          bad_needed=0
+          while IFS= read -r need; do
+            case "$need" in
+              libm.so|libdl.so|libc.so) ;;
+              *) echo "::error::TV libcurl.so 出现非白名单 DT_NEEDED: $need"; bad_needed=1 ;;
+            esac
+          done <<< "$needed_list"
+          [ "$bad_needed" -eq 0 ] || exit 1
+          rt="$work/assets/flutter_assets/assets/curl_runtime"
+          for name in cacert.pem LICENSE-curl.txt LICENSE-mbedtls.txt manifest.json; do
+            test -f "$rt/$name" || { echo "::error::TV APK 缺少 curl_runtime/$name"; exit 1; }
+          done
+          grep -q 'BEGIN CERTIFICATE' "$rt/cacert.pem" || { echo "::error::cacert.pem 无证书内容"; exit 1; }
+          # ADR 003 §16.10/§16.11：manifest 随 APK 分发，大小写不敏感正则复查
+          # 不得含主机绝对路径（盘符前不得是字母，避免误伤 https://）与用户目录。
+          if grep -Eiq '(^|[^A-Za-z])[A-Za-z]:(\\|/)' "$rt/manifest.json"; then
+            echo "::error::TV manifest.json 含主机绝对路径（盘符形态）"
+            exit 1
+          fi
+          if grep -Eiq '/users/|/home/|\\users\\' "$rt/manifest.json"; then
+            echo "::error::TV manifest.json 含主机用户目录路径"
+            exit 1
+          fi
+          echo "TV manifest 主机路径正则扫描通过"
+          echo "TV Android curl 运行时 ELF/资产校验通过"
+
+      - name: Rename APK
+        id: rename
+        run: |
+          # 上游 #96 matrix 架构下文件名由 plan job 的 matrix.filename/APK_NAME 决定；
+          # fork 无 release secret 的验证构建追加 -debugsigned 后缀（ADR 003 §16.15）。
+          final_name="$APK_NAME"
+          if [ "${{ steps.signing.outputs.mode }}" = "debug" ]; then
+            final_name="${APK_NAME%.apk}-debugsigned.apk"
+          fi
           cp build/app/outputs/flutter-apk/app-tv-release.apk \
-             build/app/outputs/flutter-apk/MisaTV-TV-arm64.apk
+             "build/app/outputs/flutter-apk/$final_name"
+          echo "apk_name=$final_name" >> "$GITHUB_OUTPUT"
 
       - name: Upload TV APK
         uses: actions/upload-artifact@v4
         with:
-          name: misatv-android-tv
-          path: build/app/outputs/flutter-apk/MisaTV-TV-arm64.apk
+          name: ${{ matrix.artifact }}${{ steps.signing.outputs.mode == 'debug' && '-debugsigned' || '' }}
+          path: build/app/outputs/flutter-apk/${{ steps.rename.outputs.apk_name }}
           if-no-files-found: error
           retention-days: 30
 
       - name: 挂到 Release 资产
-        if: github.event_name == 'release'
+        if: (github.event_name == 'release' || inputs.release_tag != '') && steps.signing.outputs.mode != 'debug'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
-          tag="${{ github.event.release.tag_name }}"
-          gh release upload "$tag" \
-            build/app/outputs/flutter-apk/MisaTV-TV-arm64.apk \
+          gh release upload "$TAG" \
+            "build/app/outputs/flutter-apk/$APK_NAME" \
             --repo "${{ github.repository }}" --clobber

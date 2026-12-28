@@ -2,12 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../app.dart';
-import '../../core/app_variant.dart';
+import '../../core/theme/app_theme.dart';
 import '../../core/app_version.dart';
 import '../../core/logging/app_log.dart';
 import '../../core/net/proxy_config.dart';
@@ -16,14 +16,15 @@ import '../../core/platform/player_window.dart';
 import '../../core/platform/window_service.dart';
 import '../../models/dav.dart';
 import '../../models/player_fit.dart';
+import '../../models/windows_render.dart';
 import '../../models/site_config.dart';
 import '../../models/source_health.dart';
 import '../../models/user_data.dart';
 import '../../services/artwork/artwork_service.dart';
 import '../../services/artwork/tmdb_auth.dart';
-import '../../services/backup_data.dart';
-import '../../services/boss_key/boss_key_service.dart';
-import '../../services/content_filter.dart';
+import 'family_profiles_page.dart';
+import 'viewing_stats_host_page.dart';
+import '../../services/bundled_runtime.dart';
 import '../../services/update/update_service.dart';
 import '../../services/danmaku/danmaku_endpoints.dart';
 import '../../services/danmaku/danmaku_models.dart';
@@ -39,16 +40,23 @@ import '../../services/live/live_ua_policy.dart';
 import '../../services/jvm/jvm_runtime.dart';
 import '../../services/mpv_extension.dart';
 import '../../services/player/external_players.dart';
+import '../../services/player/audio_loudness_processor.dart';
 import '../../services/py_runtime_service.dart';
 import '../../services/relay/local_relay.dart';
-import '../../services/runtime_extension.dart';
+import '../../services/playback/cache_download_identity.dart';
 import '../../state/app_state.dart';
+import '../../models/nav_bar_position.dart';
 import '../widgets/drive_cookie_dialog.dart';
 import '../widgets/drive_web_login_dialog.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/glass.dart';
 import '../widgets/import_sheet.dart';
 import '../widgets/name_input_dialog.dart';
+import '../widgets/play_diagnosis_panel.dart';
+import '../widgets/backup_restore_flow.dart';
+import '../widgets/repo_picker.dart';
+import '../widgets/site_favorites.dart';
+import '../widgets/special_thanks.dart';
 import '../widgets/uc_tv_login_dialog.dart';
 import '../widgets/update_dialog.dart';
 import '../widgets/xunlei_login_dialog.dart';
@@ -78,12 +86,6 @@ class SettingsPage extends StatefulWidget {
 class SettingsPageState extends State<SettingsPage> {
   final ScrollController _scroll = ScrollController();
   final GlobalKey<_SectionState> _playSectionKey = GlobalKey<_SectionState>();
-  final GlobalKey<_JvmRuntimeTileState> _jvmTileKey =
-      GlobalKey<_JvmRuntimeTileState>();
-  final GlobalKey<_ArmBridgeTileState> _guardTileKey =
-      GlobalKey<_ArmBridgeTileState>();
-  final GlobalKey<_PythonRuntimeTileState> _pythonTileKey =
-      GlobalKey<_PythonRuntimeTileState>();
 
   /// 当前父分类（分页）。原有分类都挂在下面四个父分类里。
   int _pageIndex = 0;
@@ -223,40 +225,6 @@ class SettingsPageState extends State<SettingsPage> {
     );
   }
 
-  /// 展开「播放」并滚动到对应扩展卡片，然后开始下载。
-  Future<void> revealRuntime(RuntimeExtension kind) async {
-    if (_pageIndex != _playPage) {
-      _selectPage(_playPage);
-      await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return;
-    }
-    _playSectionKey.currentState?.expand();
-    await WidgetsBinding.instance.endOfFrame;
-    if (!mounted) return;
-    final target = switch (kind) {
-      RuntimeExtension.jvm => _jvmTileKey.currentContext,
-      RuntimeExtension.guard => _guardTileKey.currentContext,
-      RuntimeExtension.python => _pythonTileKey.currentContext,
-    };
-    if (target != null && target.mounted) {
-      await Scrollable.ensureVisible(
-        target,
-        alignment: 0.08,
-        duration: const Duration(milliseconds: 320),
-        curve: Curves.easeOutCubic,
-      );
-    }
-    if (!mounted) return;
-    switch (kind) {
-      case RuntimeExtension.jvm:
-        await _jvmTileKey.currentState?.startInstall();
-      case RuntimeExtension.guard:
-        await _guardTileKey.currentState?.startInstall();
-      case RuntimeExtension.python:
-        await _pythonTileKey.currentState?.startInstall();
-    }
-  }
-
   /// 网盘登录/凭据集中弹窗：设置页只保留入口，避免主页区块被 Cookie 配置挤满。
   Future<void> _openDriveAccounts(BuildContext context) async {
     final app = AppScope.of(context);
@@ -337,54 +305,36 @@ class SettingsPageState extends State<SettingsPage> {
         !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final narrow = constraints.maxWidth < 760;
+        final narrow =
+            constraints.maxWidth < 860 ||
+            MediaQuery.textScalerOf(context).scale(14) > 20;
+        final gutter = AppTheme.pageGutter(constraints.maxWidth);
+        final pager = _SettingsPager(
+          index: _pageIndex,
+          onChanged: _selectPage,
+          rail: !narrow,
+        );
+        final heading = Row(
+          children: [
+            Expanded(child: Text('设置', style: theme.textTheme.headlineSmall)),
+            if (_pageIndex == _contentPage)
+              FilledButton.tonalIcon(
+                onPressed: () => showImportConfigSheet(context),
+                icon: const Icon(Icons.add_rounded, size: 19),
+                label: const Text('导入源'),
+              ),
+          ],
+        );
         return Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1000),
+          child: _SettingsLayout(
+            narrow: narrow,
+            gutter: gutter,
+            heading: heading,
+            pager: pager,
             child: ListView(
               controller: _scroll,
-              padding: EdgeInsets.fromLTRB(
-                isAndroid ? 14 : (narrow ? 18 : 28),
-                8,
-                isAndroid ? 14 : (narrow ? 18 : 28),
-                isAndroid ? 96 : 120,
-              ),
+              padding: const EdgeInsets.only(bottom: 72),
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '设置',
-                            style: theme.textTheme.headlineSmall?.copyWith(
-                              fontSize: isAndroid ? 22 : 26,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            '所有数据都只保存在这台设备上',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurface.withValues(
-                                alpha: 0.5,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (_pageIndex == _contentPage)
-                      FilledButton.tonalIcon(
-                        onPressed: () => showImportConfigSheet(context),
-                        icon: const Icon(Icons.add_rounded),
-                        label: const Text('导入源'),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 18),
-                _SettingsPager(index: _pageIndex, onChanged: _selectPage),
-                const SizedBox(height: 16),
                 if (_pageIndex == _contentPage) ...[
                   _Section(
                     title: '订阅配置',
@@ -415,6 +365,11 @@ class SettingsPageState extends State<SettingsPage> {
                                 spacing: 4,
                                 runSpacing: 4,
                                 children: [
+                                  TextButton.icon(
+                                    onPressed: () => showSiteFavorites(context),
+                                    icon: const Icon(Icons.favorite_rounded),
+                                    label: const Text('站点收藏夹'),
+                                  ),
                                   if (!kIsWeb) ...[
                                     TextButton.icon(
                                       onPressed: () =>
@@ -423,7 +378,11 @@ class SettingsPageState extends State<SettingsPage> {
                                         Icons.file_open_outlined,
                                         size: 17,
                                       ),
-                                      label: const Text('本地 JSON'),
+                                      label: Text(
+                                        _androidSettingsUi
+                                            ? '本地配置目录'
+                                            : '本地 JSON',
+                                      ),
                                     ),
                                     TextButton.icon(
                                       onPressed: () =>
@@ -479,15 +438,19 @@ class SettingsPageState extends State<SettingsPage> {
                                 ],
                               ),
                               const SizedBox(height: 8),
-                              for (final profile in app.vodProfiles) ...[
+                              for (final profile
+                                  in app.standaloneVodProfiles) ...[
                                 _ProfileTile(profile: profile, app: app),
-                                if (profile != app.vodProfiles.last)
-                                  const SizedBox(height: 8),
+                                const SizedBox(height: 8),
+                              ],
+                              for (final group in app.depotGroups) ...[
+                                _DepotGroupTile(group: group, app: app),
+                                const SizedBox(height: 8),
                               ],
                             ],
                           ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '站点',
                     icon: Icons.dns_rounded,
@@ -507,7 +470,7 @@ class SettingsPageState extends State<SettingsPage> {
                           )
                         : _SiteList(sites: app.config!.sites, app: app),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: 'Kazumi 规则',
                     icon: Icons.auto_awesome_rounded,
@@ -568,7 +531,7 @@ class SettingsPageState extends State<SettingsPage> {
                             ],
                           ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '直播源',
                     icon: Icons.live_tv_rounded,
@@ -687,7 +650,7 @@ class SettingsPageState extends State<SettingsPage> {
                 ],
                 if (_pageIndex == _contentPage &&
                     app.activeReport.items.any((e) => e.status != 'OK')) ...[
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '导入诊断',
                     icon: Icons.healing_rounded,
@@ -756,7 +719,7 @@ class SettingsPageState extends State<SettingsPage> {
                   ),
                 ],
                 if (_pageIndex == _contentPage) ...[
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '源审计',
                     icon: Icons.manage_search_rounded,
@@ -918,7 +881,7 @@ class SettingsPageState extends State<SettingsPage> {
                   ),
                 ],
                 if (_pageIndex == _contentPage) ...[
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '源健康',
                     icon: Icons.health_and_safety_outlined,
@@ -1021,10 +984,43 @@ class SettingsPageState extends State<SettingsPage> {
                           ],
                         ),
                         const SizedBox(height: 18),
-                        Text('底部横条', style: theme.textTheme.labelMedium),
+                        if (NavBarPosition.configurable) ...[
+                          Text('导航栏位置', style: theme.textTheme.labelMedium),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (final position in NavBarPosition.values)
+                                ChoiceChip(
+                                  key: ValueKey(
+                                    'nav-position-${position.name}',
+                                  ),
+                                  avatar: Icon(switch (position) {
+                                    NavBarPosition.bottom =>
+                                      Icons.border_bottom_rounded,
+                                    NavBarPosition.left =>
+                                      Icons.border_left_rounded,
+                                    NavBarPosition.right =>
+                                      Icons.border_right_rounded,
+                                  }, size: 18),
+                                  showCheckmark: false,
+                                  label: Text(position.label),
+                                  selected: app.navBarPosition == position,
+                                  onSelected: (_) =>
+                                      app.setNavBarPosition(position),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                        Text('导航栏显示', style: theme.textTheme.labelMedium),
                         const SizedBox(height: 4),
                         Text(
-                          '常驻时固定在底部；自动隐藏时只在鼠标靠近窗口底部时滑出，并可遮住上方封面',
+                          isAndroid ||
+                                  defaultTargetPlatform == TargetPlatform.iOS
+                              ? '自动隐藏后，轻点或上滑底部短条即可展开导航。'
+                              : '常驻时为导航栏预留空间。自动隐藏时，鼠标靠近窗口${app.navBarPosition.effective.label}边缘即可唤出。',
                           style: theme.textTheme.labelSmall?.copyWith(
                             color: theme.colorScheme.onSurface.withValues(
                               alpha: 0.55,
@@ -1049,7 +1045,7 @@ class SettingsPageState extends State<SettingsPage> {
                           ],
                         ),
                         const SizedBox(height: 12),
-                        Text('横条大小', style: theme.textTheme.labelMedium),
+                        Text('导航栏大小', style: theme.textTheme.labelMedium),
                         const SizedBox(height: 8),
                         Wrap(
                           spacing: 8,
@@ -1189,7 +1185,7 @@ class SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '界面与首页',
                     icon: Icons.dashboard_customize_outlined,
@@ -1346,7 +1342,7 @@ class SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     key: _playSectionKey,
                     title: '播放行为',
@@ -1358,9 +1354,16 @@ class SettingsPageState extends State<SettingsPage> {
                       ' · 换线 ${app.playerSettings.autoSwitchLine ? '开' : '关'}',
                       style: theme.textTheme.labelSmall,
                     ),
-                    summary: _PlaySummary(app: app),
+                    summary: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _PlaySummary(app: app),
+                        _HoldRateSelector(app: app),
+                      ],
+                    ),
                     child: Column(
                       children: [
+                        _HoldRateSelector(app: app),
                         SwitchListTile.adaptive(
                           value: app.playerSettings.autoPlayNext,
                           onChanged: (v) => app.setPlayerSettings(
@@ -1400,16 +1403,29 @@ class SettingsPageState extends State<SettingsPage> {
                           subtitle: const Text('退出播放器时保存进度，下次继续'),
                           contentPadding: EdgeInsets.zero,
                         ),
+                        if (AudioLoudnessProcessor.supported)
+                          SwitchListTile.adaptive(
+                            value: app.playerSettings.audioNormalize,
+                            onChanged: (v) => app.setPlayerSettings(
+                              app.playerSettings.copyWith(audioNormalize: v),
+                            ),
+                            title: const Text('音量标准化与峰值保护'),
+                            subtitle: Text(
+                              '仅内置播放器：统一到 '
+                              '${AudioLoudnessProcessor.targetLabel}，默认关闭；'
+                              '关闭后恢复原始输出，不改变用户音量/静音',
+                            ),
+                            contentPadding: EdgeInsets.zero,
+                          ),
                         SwitchListTile.adaptive(
-                          value: app.playerSettings.incognito,
+                          value: app.playerSettings.miniWindowDragAnywhere,
                           onChanged: (v) => app.setPlayerSettings(
-                            app.playerSettings.copyWith(incognito: v),
+                            app.playerSettings.copyWith(
+                              miniWindowDragAnywhere: v,
+                            ),
                           ),
-                          title: const Text('无痕模式'),
-                          subtitle: const Text(
-                            '所有播放都不写入观看历史、不保存断点进度；'
-                            '播放器内仍可对单次播放临时关闭',
-                          ),
+                          title: const Text('允许拖动小窗'),
+                          subtitle: const Text('小窗模式下按住画面即可拖动窗口；关闭时只有顶栏能拖'),
                           contentPadding: EdgeInsets.zero,
                         ),
                         ListTile(
@@ -1445,6 +1461,27 @@ class SettingsPageState extends State<SettingsPage> {
                           ),
                         ),
                         SwitchListTile.adaptive(
+                          value: app.playerSettings.doubleTapPlayback,
+                          onChanged: (v) => app.setPlayerSettings(
+                            app.playerSettings.copyWith(doubleTapPlayback: v),
+                          ),
+                          title: const Text('双击画面暂停或继续'),
+                          subtitle: const Text('适用于内置点播播放器，关闭时双击切换全屏'),
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                        SwitchListTile.adaptive(
+                          value: app.playerSettings.chromeOnMouseMove,
+                          onChanged: (v) => app.setPlayerSettings(
+                            app.playerSettings.copyWith(chromeOnMouseMove: v),
+                          ),
+                          title: const Text('鼠标移动唤出控制栏'),
+                          subtitle: const Text(
+                            '移动鼠标就显示顶栏 / 底栏，静止几秒后自动收起；'
+                            '关闭后需要单击画面才唤出',
+                          ),
+                          contentPadding: EdgeInsets.zero,
+                        ),
+                        SwitchListTile.adaptive(
                           value: app.playerSettings.m3u8Purify,
                           onChanged: (v) => app.setPlayerSettings(
                             app.playerSettings.copyWith(m3u8Purify: v),
@@ -1457,6 +1494,24 @@ class SettingsPageState extends State<SettingsPage> {
                     ),
                   ),
                   const SizedBox(height: 16),
+                  if (!kIsWeb &&
+                      defaultTargetPlatform == TargetPlatform.windows) ...[
+                    _Section(
+                      title: '视频渲染',
+                      icon: Icons.display_settings_rounded,
+                      summary: Text(
+                        '${app.playerSettings.windowsRender.decoder.label} · ${app.playerSettings.windowsRender.limit.label}',
+                        style: theme.textTheme.labelSmall,
+                      ),
+                      child: _WindowsRenderSettings(
+                        value: app.playerSettings.windowsRender,
+                        update: (v) => app.setPlayerSettings(
+                          app.playerSettings.copyWith(windowsRender: v),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
                   // 解码内核只在 Android 有实际作用：桌面端固定走 FFmpeg/libmdk，
                   // 没有 ExoPlayer 可回落，player_page._ensureFvp() 在非 Android
                   // 直接 return，这个开关点了也不生效。
@@ -1554,7 +1609,7 @@ class SettingsPageState extends State<SettingsPage> {
                           ),
                           title: const Text('边播边缓存'),
                           subtitle: const Text(
-                            '把已下行的分片存到本地：重看、拖回看过的位置直接读盘，不再回源',
+                            '按播放进度分块缓存，回看时优先读盘。大视频也无需一次存下整片。',
                           ),
                           contentPadding: EdgeInsets.zero,
                         ),
@@ -1563,7 +1618,7 @@ class SettingsPageState extends State<SettingsPage> {
                           title: '缓存容量上限',
                           subtitle:
                               '${app.playerSettings.streamCacheMb} MB'
-                              '（超出后按最久未使用淘汰）',
+                              '（与下一集预加载共用，满后自动清理最久未用的缓存）',
                           onTap: () => _pickStreamCacheSize(context, app),
                         ),
                         _ActionRow(
@@ -1575,7 +1630,7 @@ class SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '画面与播放器',
                     icon: Icons.aspect_ratio_rounded,
@@ -1624,7 +1679,7 @@ class SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '下载与网盘',
                     icon: Icons.cloud_download_outlined,
@@ -1655,7 +1710,16 @@ class SettingsPageState extends State<SettingsPage> {
                               '支持暂停 / 继续 / 删除，也可只清记录、保留文件',
                           onTap: () => Navigator.of(context).push(
                             MaterialPageRoute<void>(
-                              builder: (_) => const VideoDownloadsPage(),
+                              builder: (_) => VideoDownloadsPage(
+                                cache: LocalRelay.instance.streamCache,
+                                identityForEntry: (entry) =>
+                                    cacheEntryDownloadIdentity(
+                                      memberId: app.activeViewerId.value,
+                                      subscriptionId: app.activeProfileId ?? '',
+                                      cacheKey: entry.key,
+                                    ),
+                                titleForEntry: cacheEntryDownloadTitle,
+                              ),
                             ),
                           ),
                         ),
@@ -1691,7 +1755,7 @@ class SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '协同与媒体',
                     icon: Icons.hub_outlined,
@@ -1751,7 +1815,7 @@ class SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '网络',
                     icon: Icons.vpn_lock_outlined,
@@ -1785,7 +1849,7 @@ class SettingsPageState extends State<SettingsPage> {
                     ),
                   ),
 
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '字幕与弹幕',
                     icon: Icons.subtitles_outlined,
@@ -1865,13 +1929,13 @@ class SettingsPageState extends State<SettingsPage> {
                       initiallyExpanded: false,
                       trailing: Text(
                         isWindows
-                            ? 'MPV / Python / JVM / 加固壳 / 字体'
+                            ? 'MPV / 字体可选 · Python / JVM / 加固壳已内置'
                             : 'Python（内置）',
                         style: theme.textTheme.labelSmall,
                       ),
                       summary: Text(
                         isWindows
-                            ? '第三方播放器、蜘蛛运行时、加固壳与标题字体按需下载'
+                            ? 'Python / JVM / 加固壳随包内置；MPV 与标题字体仍可按需下载'
                             : 'Python 3.12 随 APK 内置，PY 蜘蛛源可直接使用',
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: theme.colorScheme.onSurface.withValues(
@@ -1885,12 +1949,12 @@ class SettingsPageState extends State<SettingsPage> {
                             const _MpvExtensionTile(),
                             const Divider(height: 24),
                           ],
-                          _PythonRuntimeTile(key: _pythonTileKey),
+                          _PythonRuntimeTile(),
                           if (isWindows) ...[
                             const Divider(height: 24),
-                            _JvmRuntimeTile(key: _jvmTileKey),
+                            _JvmRuntimeTile(),
                             const Divider(height: 24),
-                            _ArmBridgeTile(key: _guardTileKey),
+                            _ArmBridgeTile(),
                             const Divider(height: 24),
                             AnimatedBuilder(
                               animation: HeroFontService.instance,
@@ -1924,156 +1988,6 @@ class SettingsPageState extends State<SettingsPage> {
                       ),
                     ),
                   ],
-                  if (!kIsWeb) ...[
-                    const SizedBox(height: 16),
-                    _Section(
-                      title: '性能',
-                      icon: Icons.speed_rounded,
-                      collapsible: true,
-                      initiallyExpanded: false,
-                      trailing: Text(
-                        app.playerSettings.jsWorkerPool ||
-                                app.playerSettings.keepSpiderHosts
-                            ? '已开启'
-                            : '默认',
-                        style: theme.textTheme.labelSmall,
-                      ),
-                      summary: Text(
-                        'JS 并行：${app.playerSettings.jsWorkerPool ? '开' : '关'}'
-                        ' · JVM 保温：${app.playerSettings.keepSpiderHosts ? '开' : '关'}',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.colorScheme.onSurface.withValues(
-                            alpha: 0.45,
-                          ),
-                        ),
-                      ),
-                      child: Column(
-                        children: [
-                          SwitchListTile.adaptive(
-                            value: app.playerSettings.jsWorkerPool,
-                            onChanged: (v) => app.setPlayerSettings(
-                              app.playerSettings.copyWith(jsWorkerPool: v),
-                            ),
-                            title: const Text('JS 蜘蛛并行（实验）'),
-                            subtitle: const Text(
-                              '多 JS 源同时搜索 / 浏览时最多使用 3 个 QuickJS 执行器，'
-                              '避免所有请求排在一个 isolate 里；更占内存，默认关闭',
-                            ),
-                            contentPadding: EdgeInsets.zero,
-                          ),
-                          Text(
-                            '开启后每个执行器使用独立的脚本本地存储文件。'
-                            '如果某个 JS 源依赖 local 里的长期状态，切换开关后可能需要重新初始化一次。',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurface.withValues(
-                                alpha: 0.5,
-                              ),
-                              height: 1.5,
-                            ),
-                          ),
-                          const Divider(height: 24),
-                          SwitchListTile.adaptive(
-                            value: app.playerSettings.keepSpiderHosts,
-                            onChanged: (v) => app.setPlayerSettings(
-                              app.playerSettings.copyWith(keepSpiderHosts: v),
-                            ),
-                            title: const Text('常驻 JVM 保温（实验）'),
-                            subtitle: const Text(
-                              '搜索 / 浏览结束后保留 JVM 取数进程 2 分钟，减少再次冷启动；'
-                              '更占内存，默认关闭',
-                            ),
-                            contentPadding: EdgeInsets.zero,
-                          ),
-                          const Divider(height: 24),
-                          _SpiderPoolSizeTile(app: app),
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
-                if (_pageIndex == _safetyPage) ...[
-                  _Section(
-                    title: '内容过滤',
-                    icon: Icons.shield_outlined,
-                    collapsible: true,
-                    initiallyExpanded: false,
-                    trailing: Text(
-                      app.contentFilter.enabled ? '已开启' : '已关闭',
-                      style: theme.textTheme.labelSmall,
-                    ),
-                    summary: _ContentFilterSummary(app: app),
-                    child: Column(
-                      children: [
-                        SwitchListTile.adaptive(
-                          value: app.contentFilter.enabled,
-                          onChanged: (v) =>
-                              _toggleContentFilter(context, app, v),
-                          title: const Text('屏蔽 R18 / 成人内容'),
-                          subtitle: const Text(
-                            '开启时设置关闭密码，关闭过滤必须输入该密码，防止儿童误关；命中关键词的条目与分类会从首页、分类与搜索结果里隐藏',
-                          ),
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                        _ActionRow(
-                          icon: Icons.rule_rounded,
-                          title: '屏蔽关键词',
-                          subtitle: app.contentFilter.keywords.isEmpty
-                              ? '未设置关键词（当前不会过滤任何内容）'
-                              : '${app.contentFilter.keywords.join(' · ')}'
-                                    '${app.contentFilter.enabled ? '' : '（过滤已关闭，暂不生效）'}',
-                          onTap: () => _editContentFilterKeywords(context),
-                        ),
-                        const Divider(height: 24),
-                        Text(
-                          '关键词不区分大小写，会匹配片名、备注、类型、地区、标签与来源名称；'
-                          '分类名（如「伦理片」）命中时会从分类栏隐藏，其内容也不会出现在搜索结果里。'
-                          '过滤只影响浏览与搜索，收藏和历史记录不会被删除；'
-                          '关闭过滤需要输入开启时设置的密码。',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: theme.colorScheme.onSurface.withValues(
-                              alpha: 0.5,
-                            ),
-                            height: 1.5,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  _Section(
-                    title: '隐私与快捷键',
-                    icon: Icons.keyboard_outlined,
-                    collapsible: true,
-                    initiallyExpanded: false,
-                    trailing: Text(
-                      bossKeyLabel(app.playerSettings.bossKey),
-                      style: theme.textTheme.labelSmall,
-                    ),
-                    summary: Text(
-                      isBossKeySet(app.playerSettings.bossKey)
-                          ? '老板键 ${bossKeyLabel(app.playerSettings.bossKey)}：暂停并收进托盘'
-                          : '老板键未设置：不占用全局热键',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurface.withValues(
-                          alpha: 0.45,
-                        ),
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        _ActionRow(
-                          icon: Icons.keyboard_outlined,
-                          title: '老板键',
-                          subtitle: isBossKeySet(app.playerSettings.bossKey)
-                              ? '${bossKeyLabel(app.playerSettings.bossKey)}'
-                                    ' · 暂停视频并收进托盘；沉浸观影模式下不生效'
-                              : '未设置 · 默认不占用任何全局热键，点此选择组合',
-                          onTap: () => _openBossKeySettings(context, app),
-                        ),
-                      ],
-                    ),
-                  ),
                 ],
                 if (_pageIndex == _accountPage) ...[
                   if (!kIsWeb) const SizedBox(height: 16),
@@ -2087,6 +2001,18 @@ class SettingsPageState extends State<SettingsPage> {
                       children: [
                         if (!kIsWeb) ...[
                           _ActionRow(
+                            icon: Icons.family_restroom_rounded,
+                            title: '家庭档案',
+                            subtitle: '成员、儿童限制、切换与按成员备份',
+                            onTap: () => openFamilyProfilesPage(context),
+                          ),
+                          _ActionRow(
+                            icon: Icons.insights_rounded,
+                            title: '年度观看报告',
+                            subtitle: '实际播放时长、观看天数与作品分布（按成员隔离）',
+                            onTap: () => openViewingStatsPage(context),
+                          ),
+                          _ActionRow(
                             icon: Icons.backup_outlined,
                             title: '导出设置备份',
                             subtitle: '订阅、收藏、历史、播放设置与网盘 Cookie（备份文件为明文）',
@@ -2097,6 +2023,15 @@ class SettingsPageState extends State<SettingsPage> {
                             title: '导入设置备份',
                             subtitle: '支持 MisaTV 备份与旧版 Win-Box 备份',
                             onTap: () => _restoreBackup(context),
+                          ),
+                          _ActionRow(
+                            icon: Icons.monitor_heart_outlined,
+                            title: '近期线路质量',
+                            subtitle: '本次运行内最近线路样本；按成员隔离，仅当前窗口',
+                            onTap: () => showRecentLineStatsDialog(
+                              context,
+                              memberKey: app.activeMemberKey,
+                            ),
                           ),
                           const Divider(height: 24),
                           _ActionRow(
@@ -2212,12 +2147,46 @@ class SettingsPageState extends State<SettingsPage> {
                                   await AppLog.openDirectory();
                                 },
                         ),
+                        if (!kIsWeb &&
+                            defaultTargetPlatform ==
+                                TargetPlatform.android) ...[
+                          const SizedBox(height: 8),
+                          _ActionRow(
+                            icon: Icons.share_rounded,
+                            title: '发送最新日志',
+                            subtitle: '拉起系统分享，自己选用哪个应用把日志发出去',
+                            onTap: AppLog.directory.isEmpty
+                                ? null
+                                : () async {
+                                    try {
+                                      final sent =
+                                          await AppLog.shareLatestLog();
+                                      if (!context.mounted) return;
+                                      if (sent == false) {
+                                        ScaffoldMessenger.of(context)
+                                            .showSnackBar(
+                                              const SnackBar(
+                                                content: Text('暂无可发送的日志文件'),
+                                              ),
+                                            );
+                                      }
+                                    } catch (e) {
+                                      if (!context.mounted) return;
+                                      ScaffoldMessenger.of(
+                                        context,
+                                      ).showSnackBar(
+                                        SnackBar(content: Text('发送日志失败：$e')),
+                                      );
+                                    }
+                                  },
+                          ),
+                        ],
                       ],
                     ),
                   ),
                 ],
                 if (_pageIndex == _safetyPage) ...[
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 10),
                   _Section(
                     title: '关于',
                     icon: Icons.info_outline_rounded,
@@ -2254,7 +2223,7 @@ class SettingsPageState extends State<SettingsPage> {
                                   ),
                                 ),
                                 Text(
-                                  'v$kAppVersion · Flutter 轻量重构',
+                                  'v$kAppVersion · 多平台影音播放器',
                                   style: theme.textTheme.labelSmall?.copyWith(
                                     color: theme.colorScheme.onSurface
                                         .withValues(alpha: 0.70),
@@ -2266,13 +2235,31 @@ class SettingsPageState extends State<SettingsPage> {
                         ),
                         const SizedBox(height: 12),
                         Text(
-                          '基于 TVBox / CatVod 生态的本地优先客户端。不提供、不分发任何影视内容，所有源由用户自行配置。'
-                          '请遵守所在地法律法规，仅用于个人学习与研究。',
+                          '在首页继续上次的播放，或从搜索、追片和私人片库找片。'
+                          'MisaTV 支持 TVBox 和 CatVod 生态，不提供或分发影视内容。'
+                          '请自行配置有权使用的来源，仅用于个人学习与研究。',
                           style: theme.textTheme.bodySmall?.copyWith(
                             height: 1.6,
                           ),
                         ),
                         const SizedBox(height: 8),
+                        _ActionRow(
+                          icon: Icons.article_outlined,
+                          title: '本版更新',
+                          subtitle: '手动搜索弹幕、媒体库续播、共享缓存上限和播放器按钮显隐',
+                          onTap: () => launchUrl(Uri.parse(kVersionNotesUrl)),
+                        ),
+                        SwitchListTile.adaptive(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('启动时自动检查更新'),
+                          subtitle: const Text('仅检查 MisaTV 新版本，关闭后仍可手动检查'),
+                          value: app.playerSettings.checkUpdatesOnStartup,
+                          onChanged: (value) => app.setPlayerSettings(
+                            app.playerSettings.copyWith(
+                              checkUpdatesOnStartup: value,
+                            ),
+                          ),
+                        ),
                         _ActionRow(
                           icon: Icons.system_update_alt_rounded,
                           title: '检查更新',
@@ -2304,6 +2291,10 @@ class SettingsPageState extends State<SettingsPage> {
                             ),
                           ],
                         ),
+                        const SizedBox(height: 16),
+                        const Divider(height: 1),
+                        const SizedBox(height: 16),
+                        const SpecialThanksSection(),
                       ],
                     ),
                   ),
@@ -2354,27 +2345,15 @@ const _allSettingsPages = <(IconData, String)>[
   (Icons.video_library_outlined, '内容与订阅'),
   (Icons.play_circle_outline_rounded, '播放与外观'),
   (Icons.cloud_outlined, '网盘与数据'),
-  (Icons.shield_outlined, '安全与关于'),
+  (Icons.info_outline_rounded, '关于'),
 ];
 
-/// TV 版只留两个分页。
+/// 分页条要显示的 (真实下标, 图标, 标题)。
 ///
-/// 砍掉的两页在电视上没有意义：
-///   · 「安全与关于」= R18 过滤密码 + 老板键 —— TV 没人用老板键；
-///   · 「播放与外观」= 主题色 / 字号 / 快捷键 / 性能调参 —— 遥控器上很难操作，
-///     而且 TV 的外观基本是固定的深色大屏。
-///
-/// 注意这里用**索引映射**而不是直接改 `_settingsPages`：
-/// 页面重建时 `_pageIndex` 是真实下标（0/1/2/3），只有分页条上的显示项被过滤，
-/// 否则点「网盘与数据」会跳到「播放与外观」的内容。
-const List<int> _tvVisiblePages = <int>[0, 2];
-
-/// 当前构建下分页条要显示的 (真实下标, 图标, 标题)。
+/// TV 版 / 沉浸观影模式不再走这个页面（见 `immersive_settings_page.dart`），
+/// 所以这里不需要任何按构建裁剪的逻辑。
 List<(int, IconData, String)> get _visibleSettingsPages => [
-  for (final i
-      in kMisaTv
-          ? _tvVisiblePages
-          : List<int>.generate(_allSettingsPages.length, (x) => x))
+  for (var i = 0; i < _allSettingsPages.length; i++)
     (i, _allSettingsPages[i].$1, _allSettingsPages[i].$2),
 ];
 
@@ -2399,121 +2378,121 @@ class _SettingsCard extends StatelessWidget {
     }
     return GlassPanel(
       padding: const EdgeInsets.fromLTRB(18, 4, 18, 4),
-      borderRadius: 24,
+      borderRadius: 12,
       child: child,
     );
   }
 }
 
-class _SettingsPager extends StatelessWidget {
-  const _SettingsPager({required this.index, required this.onChanged});
+class _SettingsLayout extends StatelessWidget {
+  const _SettingsLayout({
+    required this.narrow,
+    required this.gutter,
+    required this.heading,
+    required this.pager,
+    required this.child,
+  });
+  final bool narrow;
+  final double gutter;
+  final Widget heading, pager, child;
 
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 1160),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(gutter, narrow ? 12 : 24, gutter, 0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            heading,
+            SizedBox(height: narrow ? 8 : 20),
+            if (narrow) ...[pager, const SizedBox(height: 12)],
+            Expanded(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (!narrow)
+                    SizedBox(
+                      width: 216,
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.only(right: 24),
+                        child: pager,
+                      ),
+                    ),
+                  Expanded(child: child),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SettingsPager extends StatelessWidget {
+  const _SettingsPager({
+    required this.index,
+    required this.onChanged,
+    required this.rail,
+  });
   final int index;
   final ValueChanged<int> onChanged;
+  final bool rail;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    if (_androidSettingsUi) {
-      // 安卓：Material 顶部 Tab（下划线指示器，可横向滚动），
-      // 不再用玻璃胶囊按钮，点击区域也更接近原生控件。
-      return SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          children: [
-            for (final page in _visibleSettingsPages)
-              InkWell(
-                onTap: () => onChanged(page.$1),
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
-                  decoration: BoxDecoration(
-                    border: Border(
-                      bottom: BorderSide(
-                        width: 2,
-                        color: index == page.$1
-                            ? theme.colorScheme.primary
-                            : Colors.transparent,
-                      ),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        page.$2,
-                        size: 18,
-                        color: index == page.$1
-                            ? theme.colorScheme.primary
-                            : theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        page.$3,
-                        style: theme.textTheme.labelLarge?.copyWith(
-                          color: index == page.$1
-                              ? theme.colorScheme.primary
-                              : theme.colorScheme.onSurfaceVariant,
-                          fontWeight: index == page.$1
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-          ],
-        ),
-      );
-    }
-    return GlassPanel(
-      padding: const EdgeInsets.all(6),
-      borderRadius: 20,
-      child: Wrap(
-        spacing: 4,
-        runSpacing: 4,
-        children: [
-          for (final page in _visibleSettingsPages)
-            InkWell(
-              onTap: () => onChanged(page.$1),
-              borderRadius: BorderRadius.circular(14),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
+    final colors = theme.colorScheme;
+    final accent = AppTheme.accentForeground(colors);
+    final items = <Widget>[];
+    for (final (id, icon, label) in _visibleSettingsPages) {
+      final selected = id == index;
+      final fg = selected ? accent : colors.onSurfaceVariant;
+      items.add(
+        Semantics(
+          selected: selected,
+          button: true,
+          child: Material(
+            color: selected && rail
+                ? colors.primary.withValues(alpha: .12)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            child: InkWell(
+              onTap: () => onChanged(id),
+              borderRadius: BorderRadius.circular(10),
+              child: Container(
+                constraints: const BoxConstraints(minHeight: 48),
+                padding: EdgeInsets.symmetric(
+                  horizontal: rail ? 14 : 8,
                   vertical: 10,
                 ),
                 decoration: BoxDecoration(
-                  color: index == page.$1
-                      ? theme.colorScheme.primary.withValues(alpha: 0.16)
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: index == page.$1
-                        ? theme.colorScheme.primary.withValues(alpha: 0.35)
-                        : Colors.transparent,
-                  ),
+                  border: rail
+                      ? null
+                      : Border(
+                          bottom: BorderSide(
+                            width: 2,
+                            color: selected ? accent : Colors.transparent,
+                          ),
+                        ),
                 ),
                 child: Row(
-                  mainAxisSize: MainAxisSize.min,
+                  mainAxisSize: rail ? MainAxisSize.max : MainAxisSize.min,
+                  mainAxisAlignment: rail
+                      ? MainAxisAlignment.start
+                      : MainAxisAlignment.center,
                   children: [
-                    Icon(
-                      page.$2,
-                      size: 16,
-                      color: index == page.$1
-                          ? theme.colorScheme.primary
-                          : theme.colorScheme.onSurface.withValues(alpha: 0.76),
-                    ),
-                    const SizedBox(width: 6),
+                    if (rail) ...[
+                      Icon(icon, size: 20, color: fg),
+                      const SizedBox(width: 12),
+                    ],
                     Text(
-                      page.$3,
+                      label,
                       style: theme.textTheme.labelLarge?.copyWith(
-                        color: index == page.$1
-                            ? theme.colorScheme.primary
-                            : theme.colorScheme.onSurface.withValues(
-                                alpha: 0.75,
-                              ),
-                        fontWeight: index == page.$1
+                        color: fg,
+                        fontWeight: selected
                             ? FontWeight.w700
                             : FontWeight.w500,
                       ),
@@ -2522,10 +2501,82 @@ class _SettingsPager extends StatelessWidget {
                 ),
               ),
             ),
+          ),
+        ),
+      );
+    }
+    if (rail) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final item in items)
+            Padding(padding: const EdgeInsets.only(bottom: 4), child: item),
         ],
-      ),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, box) {
+        // 放大文字时给后两项换行，所有分类都能被发现。
+        final scaler = MediaQuery.textScalerOf(context);
+        final oneLine = scaler.scale(14) * 17 + 64;
+        if (box.maxWidth < oneLine &&
+            box.maxWidth >= scaler.scale(14) * 10 + 36 &&
+            MediaQuery.sizeOf(context).height > 490) {
+          return Wrap(
+            children: [
+              for (final item in items)
+                SizedBox(width: box.maxWidth / 2, child: item),
+            ],
+          );
+        }
+        return SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minWidth: box.maxWidth),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: items,
+            ),
+          ),
+        );
+      },
     );
   }
+}
+
+class _HoldRateSelector extends StatelessWidget {
+  const _HoldRateSelector({required this.app});
+
+  final AppState app;
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+    contentPadding: EdgeInsets.zero,
+    leading: const Icon(Icons.fast_forward_rounded),
+    title: const Text('长按快进倍率'),
+    subtitle: Text(
+      defaultTargetPlatform == TargetPlatform.windows
+          ? '鼠标左键按住点播画面临时加速，松开恢复原倍速。仅在所选倍率高于当前倍速时生效。'
+          : '按住点播画面临时加速，松开恢复原倍速。仅在所选倍率高于当前倍速时生效。',
+    ),
+    trailing: DropdownButton<double>(
+      value: app.playerSettings.holdToSpeedRate,
+      underline: const SizedBox.shrink(),
+      items: [
+        for (final rate in kHoldToSpeedRateChoices)
+          DropdownMenuItem(
+            value: rate,
+            child: Text(holdToSpeedRateLabel(rate)),
+          ),
+      ],
+      onChanged: (value) {
+        if (value == null) return;
+        app.setPlayerSettings(
+          app.playerSettings.copyWith(holdToSpeedRate: value),
+        );
+      },
+    ),
+  );
 }
 
 class _Section extends StatefulWidget {
@@ -2570,8 +2621,12 @@ class _SectionState extends State<_Section> {
     final theme = Theme.of(context);
     final header = Row(
       children: [
-        Icon(widget.icon, size: 18, color: theme.colorScheme.primary),
-        const SizedBox(width: 8),
+        Icon(
+          widget.icon,
+          size: 21,
+          color: AppTheme.accentForeground(theme.colorScheme),
+        ),
+        const SizedBox(width: 12),
         Expanded(child: Text(widget.title, style: theme.textTheme.titleMedium)),
         ?widget.trailing,
         if (widget.collapsible) ...[
@@ -2588,78 +2643,111 @@ class _SectionState extends State<_Section> {
         ],
       ],
     );
-    final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (!widget.collapsible || _expanded) ...[
-          const SizedBox(height: 12),
-          widget.child,
-        ] else if (widget.summary != null) ...[
-          const SizedBox(height: 10),
-          widget.summary!,
-        ],
-      ],
+    final label = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 15, 16, 15),
+      child: header,
     );
-    if (_androidSettingsUi) {
-      // 安卓：扁平 Material 分组 + 48dp 以上的点击行，去掉玻璃边框与阴影。
-      return Padding(
-        padding: const EdgeInsets.only(bottom: 10),
-        child: Material(
-          color: theme.colorScheme.surfaceContainerLow,
-          borderRadius: BorderRadius.circular(16),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (widget.collapsible)
-                InkWell(
-                  onTap: () => setState(() => _expanded = !_expanded),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 14,
-                    ),
-                    child: header,
-                  ),
-                )
-              else
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
-                  child: header,
-                ),
-              if (!widget.collapsible || _expanded || widget.summary != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                  child: content,
-                ),
-            ],
-          ),
-        ),
-      );
-    }
-    return GlassPanel(
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-      borderRadius: 24,
+    return Material(
+      color: theme.colorScheme.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(12),
+      clipBehavior: Clip.antiAlias,
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (widget.collapsible)
-            InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
-              borderRadius: BorderRadius.circular(12),
-              child: header,
+            Semantics(
+              expanded: _expanded,
+              button: true,
+              child: InkWell(
+                onTap: () => setState(() => _expanded = !_expanded),
+                child: label,
+              ),
             )
           else
-            header,
+            label,
           if (!widget.collapsible || _expanded) ...[
-            const SizedBox(height: 12),
-            widget.child,
-          ] else if (widget.summary != null) ...[
-            const SizedBox(height: 10),
-            widget.summary!,
-          ],
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+              child: widget.child,
+            ),
+          ] else if (widget.summary != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(49, 0, 16, 14),
+              child: widget.summary!,
+            ),
         ],
       ),
+    );
+  }
+}
+
+class _WindowsRenderSettings extends StatelessWidget {
+  const _WindowsRenderSettings({required this.value, required this.update});
+  final WindowsRender value;
+  final ValueChanged<WindowsRender> update;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('适用于 Windows 内置 MDK 播放器。更改解码或纹理选项后，请重启应用。'),
+        const SizedBox(height: 16),
+        DropdownButtonFormField<WindowsDecoder>(
+          key: ValueKey(value.decoder),
+          initialValue: value.decoder,
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: '视频解码器'),
+          items: [
+            for (final item in WindowsDecoder.values)
+              DropdownMenuItem(value: item, child: Text(item.label)),
+          ],
+          onChanged: (v) {
+            if (v != null) update(value.copyWith(decoder: v));
+          },
+        ),
+        const SizedBox(height: 16),
+        DropdownButtonFormField<TextureLimit>(
+          key: ValueKey(value.limit),
+          initialValue: value.limit,
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: '输出纹理尺寸'),
+          items: [
+            for (final item in TextureLimit.values)
+              DropdownMenuItem(value: item, child: Text(item.label)),
+          ],
+          onChanged: (v) {
+            if (v != null) update(value.copyWith(limit: v));
+          },
+        ),
+        const SizedBox(height: 8),
+        Text(
+          '限制输出可降低显存占用，不改变片源。匹配窗口仅在开播时取尺寸，之后全屏可能变模糊。',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('复用未变化的纹理（实验性）'),
+          subtitle: const Text('仅在两次取图间没有新渲染时跳过复制。出现画面异常时请关闭。'),
+          value: value.reuse,
+          onChanged: (v) => update(value.copyWith(reuse: v)),
+        ),
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('视频性能统计'),
+          subtitle: const Text('点播时在播放诊断和本地日志中记录渲染、复制和界面耗时。下次播放生效。'),
+          value: value.statistics,
+          onChanged: (v) => update(value.copyWith(statistics: v)),
+        ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: () => update(const WindowsRender()),
+            child: const Text('恢复渲染默认值'),
+          ),
+        ),
+      ],
     );
   }
 }

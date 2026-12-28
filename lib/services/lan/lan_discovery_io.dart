@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
+
 import '../../core/logging/app_log.dart';
 
 /// 局域网里一台可被流转的设备。
@@ -76,6 +78,16 @@ class LanDiscovery {
   final StreamController<List<LanDevice>> _controller =
       StreamController<List<LanDevice>>.broadcast();
 
+  /// 各网卡的 /24 定向广播地址。
+  ///
+  /// Windows 上同时存在 Hyper-V / VPN / 虚拟网卡时，发往 255.255.255.255 的包
+  /// 可能只从默认路由那块网卡出去，真实局域网那块收不到 —— 表现就是
+  /// 「另一台设备怎么都搜不到」。这里额外向每块网卡所在 /24 的广播地址各发一份。
+  final List<InternetAddress> _broadcastTargets = [];
+
+  /// 打开面板后的头几次补发：丢一个包就要再等 5 秒，面板会一直转圈。
+  final List<Timer> _burst = [];
+
   /// 本机 HTTP 端口（LanServer 启动后设置；为 0 时不公告）。
   int localPort = 0;
 
@@ -108,25 +120,17 @@ class LanDiscovery {
 
   bool get active => _active;
 
-  /// 进入被动监听：只应答 probe，不主动广播。
+  /// 进入被动监听：**只应答** probe，不广播。
   ///
-  /// 与 [start] 共用同一个 socket；已经 start 过就直接标记为 active。
+  /// [active] 表示「用户打开了流转面板，正在主动寻找设备」。它必须保持 false：
+  /// 被动就绪只是让本机能被别人找到，不该向外发任何包。
+  ///
+  /// 这里不能顺便起 [probeNow] 定时器 —— 那会把被动就绪变成常驻广播
+  /// （旧实现的缺陷：应用一启动就每 5 秒往 255.255.255.255 发包，
+  /// 与注释和 README 里「本机点流转前不会有任何外发流量」相反）。
   Future<bool> listenOnly() async {
-    if (_socket != null) {
-      _active = true;
-      _timer?.cancel();
-      _timer = Timer.periodic(announceInterval, (_) => probeNow());
-      probeNow();
-      return true;
-    }
-    final opened = await _openSocket();
-    if (opened) {
-      _active = true;
-      _timer?.cancel();
-      _timer = Timer.periodic(announceInterval, (_) => probeNow());
-      probeNow();
-    }
-    return opened;
+    if (_socket != null) return true;
+    return _openSocket();
   }
 
   Future<bool> _openSocket() async {
@@ -146,6 +150,8 @@ class LanDiscovery {
         },
       );
       _socket = socket;
+      unawaited(_WifiMulticastLock.acquire());
+      unawaited(_refreshBroadcastTargets());
       return true;
     } catch (e) {
       AppLog.w('lan', '设备发现启动失败：$e');
@@ -153,32 +159,58 @@ class LanDiscovery {
     }
   }
 
-  Future<void> start() async {
-    if (_socket != null) return;
+  /// 缓存各网卡的 /24 广播地址（用于 `probeNow` 定向发送）。
+  Future<void> _refreshBroadcastTargets() async {
     try {
-      final socket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        discoveryPort,
-        reuseAddress: true,
-        reusePort: false,
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
       );
-      socket.broadcastEnabled = true;
-      socket.listen(
-        _onEvent,
-        onError: (Object e) {
-          AppLog.w('lan', '设备发现监听异常：$e');
-        },
-      );
-      _socket = socket;
-      // 打开面板期间周期广播「谁在？」：接收方只在被问到时才应答，
-      // 所以本机不需要常驻公告，关掉面板就不再有任何广播。
-      _timer = Timer.periodic(announceInterval, (_) => probeNow());
-      probeNow();
-      AppLog.i('lan', '设备发现已启动（UDP $discoveryPort）');
-    } catch (e) {
-      // 端口被占用等：不影响播放，只是发现不了设备。
-      AppLog.w('lan', '设备发现启动失败：$e');
+      final next = <String>{};
+      for (final item in interfaces) {
+        for (final address in item.addresses) {
+          if (address.isLoopback) continue;
+          final parts = address.address.split('.');
+          if (parts.length != 4) continue;
+          next.add('${parts[0]}.${parts[1]}.${parts[2]}.255');
+        }
+      }
+      _broadcastTargets
+        ..clear()
+        ..addAll(next.map(InternetAddress.new));
+    } catch (_) {
+      // 拿不到网卡列表时只用 255.255.255.255。
     }
+  }
+
+  Future<void> start() async {
+    // ★ 不能在这里 `if (_socket != null) return;`：
+    //   应用启动时 main 已经调用 listenOnly() 占住了 9981（为了能被别人找到），
+    //   用户再打开流转面板时 start() 会因为 socket 已存在直接返回，
+    //   既不建定时器也不发 probe —— 面板永远「搜索中」。
+    //   socket 复用，但主动寻找状态必须重新建立。
+    final opened = await _openSocket();
+    if (!opened) return;
+    await _refreshBroadcastTargets();
+    _timer?.cancel();
+    _active = true;
+    _timer = Timer.periodic(announceInterval, (_) => probeNow());
+    probeNow();
+    // 头两次补发：UDP 丢一个包就要再等 5 秒，面板会一直转圈。
+    for (final timer in _burst) {
+      timer.cancel();
+    }
+    _burst
+      ..clear()
+      ..addAll([
+        Timer(const Duration(milliseconds: 800), () {
+          if (_active) probeNow();
+        }),
+        Timer(const Duration(seconds: 2), () {
+          if (_active) probeNow();
+        }),
+      ]);
+    AppLog.i('lan', '设备发现已启动（主动寻找，UDP $discoveryPort）');
   }
 
   /// 结束「主动寻找」：停止广播与设备列表刷新，但**保留 socket**。
@@ -188,6 +220,10 @@ class LanDiscovery {
   Future<void> stop() async {
     _timer?.cancel();
     _timer = null;
+    for (final timer in _burst) {
+      timer.cancel();
+    }
+    _burst.clear();
     _active = false;
     _devices.clear();
     AppLog.i('lan', '设备发现已转为被动监听');
@@ -196,6 +232,7 @@ class LanDiscovery {
   /// 彻底关闭（应用退出时调用）。
   Future<void> close() async {
     await stop();
+    await _WifiMulticastLock.release();
     _socket?.close();
     _socket = null;
     AppLog.i('lan', '设备发现已关闭');
@@ -229,8 +266,22 @@ class LanDiscovery {
           'platform': platform,
         }),
       );
-      // 只回给问的人，不做广播，避免打扰同网段其它设备。
+      // 只回给问的人，不做周期广播，避免打扰同网段其它设备。
       socket.send(payload, probe.address, discoveryPort);
+      // 再补一份到对方所在 /24 的广播地址：单播回包在多网卡 / 防火墙场景下
+      // 偶尔会被丢掉，而推送方的 socket 绑的是 anyIPv4，广播包同样能收到。
+      final parts = probe.address.address.split('.');
+      if (parts.length == 4) {
+        try {
+          socket.send(
+            payload,
+            InternetAddress('${parts[0]}.${parts[1]}.${parts[2]}.255'),
+            discoveryPort,
+          );
+        } catch (_) {
+          // 补发失败无所谓，单播那一份已经发过了。
+        }
+      }
     } catch (_) {
       // 单次应答失败无所谓，下次 probe 还会有机会。
     }
@@ -244,7 +295,19 @@ class LanDiscovery {
       final payload = utf8.encode(
         jsonEncode({'app': 'MisaTV', 'kind': 'flow-probe', 'id': deviceId}),
       );
-      socket.send(payload, InternetAddress('255.255.255.255'), discoveryPort);
+      // 先发限播地址，再逐个网卡发 /24 定向广播：多网卡机器上两者覆盖的
+      // 出口不一定相同，只发 255.255.255.255 经常从虚拟网卡出去。
+      final targets = <InternetAddress>[
+        InternetAddress('255.255.255.255'),
+        ..._broadcastTargets,
+      ];
+      for (final target in targets) {
+        try {
+          socket.send(payload, target, discoveryPort);
+        } catch (_) {
+          // 单块网卡发不出去不影响其它网卡。
+        }
+      }
     } catch (e) {
       AppLog.w('lan', '设备探测发送失败：$e');
     }
@@ -252,9 +315,14 @@ class LanDiscovery {
 
   void _onEvent(RawSocketEvent event) {
     if (event != RawSocketEvent.read) return;
-    final datagram = _socket?.receive();
-    if (datagram == null) return;
-    _onDatagram(datagram);
+    // 一次 read 事件可能对应多个已经排队的 UDP 包（多台设备同时应答）。
+    // 只 receive() 一次会把后面的包留到下一次事件，弱网下容易表现为
+    // 「只能搜到一台 / 偶尔搜不到」。
+    while (true) {
+      final datagram = _socket?.receive();
+      if (datagram == null) break;
+      _onDatagram(datagram);
+    }
   }
 
   void _onDatagram(Datagram datagram) {
@@ -304,5 +372,36 @@ class LanDiscovery {
   void _emit() {
     if (_controller.isClosed) return;
     _controller.add(devices);
+  }
+}
+
+/// 安卓的 Wi-Fi 省电会过滤广播 / 组播 UDP：没有 MulticastLock 时，别的设备
+/// 发来的 `flow-probe` 经常收不到，表现就是「Windows 找不到安卓」。
+/// 其他平台是空实现；原生侧见 `MainActivity.kt` 的 WIFI_CHANNEL。
+class _WifiMulticastLock {
+  static const MethodChannel _channel = MethodChannel(
+    'com.kniephos.kniephos/wifi',
+  );
+  static bool _held = false;
+
+  static Future<void> acquire() async {
+    if (!Platform.isAndroid || _held) return;
+    try {
+      await _channel.invokeMethod<void>('acquireMulticastLock');
+      _held = true;
+      AppLog.i('lan', '已持有组播锁（安卓广播发现）');
+    } catch (e) {
+      AppLog.w('lan', '申请组播锁失败，可能收不到局域网广播：$e');
+    }
+  }
+
+  static Future<void> release() async {
+    if (!Platform.isAndroid || !_held) return;
+    _held = false;
+    try {
+      await _channel.invokeMethod<void>('releaseMulticastLock');
+    } catch (_) {
+      // 释放失败随系统回收，不影响使用。
+    }
   }
 }

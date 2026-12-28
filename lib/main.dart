@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -17,26 +17,36 @@ import 'core/platform/portable_app_data.dart';
 import 'core/platform/window_service.dart';
 import 'player_window.dart';
 import 'models/site_config.dart';
+import 'models/viewer_identity.dart';
 import 'models/vod.dart';
 import 'services/boss_key/boss_key_service.dart';
 import 'services/cms_source.dart';
+import 'services/download/download_adapters.dart';
 import 'services/fonts/hero_fonts.dart';
+import 'services/follow_reminders/follow_notification_click_router.dart';
+import 'services/follow_reminders/follow_reminder_scheduler.dart';
 import 'services/jar_spider_service.dart';
 import 'services/js_spider_service.dart';
+import 'services/js_spider/node_cat_vod.dart';
 import 'services/live/tvbus.dart';
 import 'services/live_service.dart';
 import 'services/local_store.dart';
+import 'services/media/media_server_sync_service.dart';
+import 'services/mpv_extension.dart';
 import 'services/player/external_playlist.dart';
 import 'services/player/player_window_session.dart';
+import 'services/playback/offline_playback_hooks.dart';
 import 'services/py_spider_service.dart';
 import 'services/relay/local_relay.dart';
 import 'services/relay/proxy_rules.dart';
 import 'services/search_service.dart';
 import 'services/source_service.dart';
 import 'services/support_dir_migration.dart';
+import 'services/tv_assist_host/tv_assist_session_host.dart';
 import 'services/torrent/torrent_play.dart';
 import 'state/app_state.dart';
 import 'services/subtitle/subtitle_package_store.dart';
+import 'ui/widgets/drive_web_login_dialog.dart';
 
 void main(List<String> args) {
   runZonedGuarded(() => _bootstrap(args), (error, stack) {
@@ -114,8 +124,6 @@ Future<void> _bootstrap(
     }
   });
 
-  setupPlayerEngine();
-
   // 数据与运行时默认放在软件安装目录（<exe>/userdata），实现便携/绿色版；
   // 安装目录不可写（Program Files 等）时回落到系统默认目录。
   // 改名 MisaTV 会改变 Windows 的默认应用数据目录（版本信息里的产品名），
@@ -139,11 +147,15 @@ Future<void> _bootstrap(
     return true;
   };
   AppLog.i('app', '日志目录: ${AppLog.directory}');
+  // 构建标记：排查「改了没生效」时，用它确认 APK 到底是不是含最新改动的这一版。
+  AppLog.i('app', '构建标记: aowu-bridge-2026-12-10g');
+  AppLog.i('app', '构建特性: 网盘免登录直链 + 安卓SurfaceView + Windows全屏瞬切');
 
   // 沉浸 Hero 的可选字体包：后台恢复已安装字体，不阻塞首屏。
   unawaited(HeroFontService.instance.init());
 
   final store = await LocalStore.create();
+  setupPlayerEngine(store.loadPlayerSettings().windowsRender);
   // 窗口尺寸记忆存在便携目录的偏好里，必须等 LocalStore 就绪后再建窗口。
   await setupDesktopWindow(size: store.loadWindowSize());
   final http = AppHttp();
@@ -170,7 +182,32 @@ Future<void> _bootstrap(
   );
   // 播放失败时由 AppState 按需刷新网盘会话（夸克 `/member` 补发新 `__puus`）。
   sourceService.jar.refreshDriveSession = state.refreshDriveSession;
+  // 网盘「免登录直链」开关（功能页）：开启后未绑账号时走游客取链。
+  sourceService.jar.guestDriveEnabled = () =>
+      state.playerSettings.driveGuestLinks;
   await state.init();
+  // 媒体服务器同步默认关闭；无痕期间一律拒绝上报（C 的同步服务读取此探针）。
+  MediaServerSyncService.incognitoProbe = () => state.playerSettings.incognito;
+  // 上次退出/崩溃前子窗口的个人写入可能仍留在队列：启动时先合并落盘。
+  unawaited(state.syncChildViewerEvents());
+  // MISA-05-01 A4：把 B 的离线下载播放/来源刷新接到 A 的统一播放入口。
+  installOfflineDownloadHooks();
+  bindOfflineDownloadApp(state);
+  state.videoDownloads.sourceRefresh = OfflineDownloadHooks.sourceRefresh;
+  // MISA-06-02 B2：启动时只加载完播延迟清理登记（不删除），再按当前成员
+  // 显式复核一次；无法确认占用/归属的文件保持原样。
+  unawaited(() async {
+    try {
+      await state.videoDownloads.ensureWatchedCleanupsLoaded();
+      await state.videoDownloads.resumePendingWatchedCleanupsOnRestart(
+        memberId: state.activeViewerId.value,
+        isChild: state.activeViewerMember?.kind == ViewerKind.child,
+        actingMemberId: state.activeViewerId.value,
+      );
+    } catch (error) {
+      AppLog.w('download', '完播延迟清理恢复失败（不影响启动）：$error');
+    }
+  }());
   // 沉浸界面点海报时跳哪个详情页：全功能版用完整的 DetailPage，
   // TV 版让入口传入 installTvDetailOpener（见 ui/detail_tv.dart）。
   //
@@ -183,17 +220,26 @@ Future<void> _bootstrap(
   // 流转是一次性的（像投屏）：不在这里常驻开启 UDP 发现，也不持久化开关。
   // 发现只在用户点「流转」时临时启动、用完收起。
   FlowReceiver.install(state, navigatorKey: appNavigatorKey);
+  // 追剧提醒的系统通知点击：载荷复核作用域/家庭权限后走追剧中心精确打开。
+  FollowNotificationClickRouter.install(state);
+  // 应用运行中即使用户没打开追剧页，也按订阅检查更新并投递提醒。
+  FollowReminderScheduler.install(state);
   // 常驻「被动就绪」：只在本机监听 HTTP 端点并应答别人的流转探测，
   // **不广播**。这样即使本机从没点过流转，别的设备也能在列表里找到它；
   // 反过来，本机点流转前不会有任何外发流量。
   //
+  // 开关持久化在 `kniephos.flowReceiveEnabled`（默认关闭，用户在功能页
+  // 显式开启后长期生效）；关闭状态下不占用 9979/9981。
+  //
   // 失败（端口被占用等）只记日志：流转不可用不该影响正常启动。
-  unawaited(
-    state.startLanSyncServer().catchError((Object e) {
-      AppLog.w('lan', '局域网接收端点启动失败（不影响启动）：$e');
-      return 0;
-    }),
-  );
+  if (state.flowReceiveWanted) {
+    unawaited(
+      state.startLanSyncServer().catchError((Object e) {
+        AppLog.w('lan', '局域网接收端点启动失败（不影响启动）：$e');
+        return 0;
+      }),
+    );
+  }
   // 老板键 / 托盘：桌面端初始化；热键被占用等情况只记日志，不影响启动。
   //
   // 注意：托盘图标**不能**在这里同步创建。Windows 上原生托盘需要窗口与消息
@@ -244,12 +290,20 @@ Future<void> _bootstrap(
       davAuth: (id) => state.davService.authHeader(id),
       btSource: () => state.torrentPlay,
       jvmProxyPort: () => sourceService.jar.activeHostProxyPort,
+      // 猫源 Node 进程端口：按 id 取（进程没起来时顺手拉起，不联网）。
+      catVodPort: (id) => NodeCatVodService.shared.ensurePort(id),
       // 边播边缓存：目录固定放在应用数据下，开关与容量上限跟着设置实时走。
       cacheDir: () => p.join(support, 'cache', 'stream'),
       cacheEnabled: () => state.playerSettings.streamCache,
       cacheLimitMb: () => state.playerSettings.streamCacheMb,
+      guestDriveEnabled: () => state.playerSettings.driveGuestLinks,
       externalEpisodeResolver: externalPlaylist.resolveEpisode,
     );
+    // 下载页 / 设置页 / 中继共用同一个边播边缓存实例：保留集合、占用与
+    // 配额淘汰必须看到同一份缓存表。
+    OfflineDownloadHooks.cacheAccessor = () => LocalRelay.instance.streamCache;
+    // 完整视频缓存条目记到当前档案名下，切换成员后不串档展示/保留。
+    LocalRelay.instance.cacheOwnerProvider = () => state.activeViewerId.value;
     // 蜘蛛调试口默认关闭：只有 `--dart-define=MISA_SPIDER_DEBUG=true` 的构建
     // 才会注册（这个路由能执行任意蜘蛛脚本，不能默认敞开）。
     const spiderDebugEnabled = bool.fromEnvironment('MISA_SPIDER_DEBUG');
@@ -264,6 +318,8 @@ Future<void> _bootstrap(
     }
     // 订阅里的代理规则（`rules[].hosts`）命中的请求走中继的通用代理口。
     ProxyRules.relayBase = () => LocalRelay.instance.baseUrl;
+    // 猫源 bundle 返回的自指地址（封面 / 播放代理）改写成中继的稳定路由。
+    NodeCatVodService.shared.relayBaseUrl = () => LocalRelay.instance.baseUrl;
     appShutdown = () async {
       // 每一步都独立限时：任何一步卡住（JVM 不退、管道挂住、中继 close 等待
       // 活跃连接）都不能拖住整个退出。以前 `sourceService.shutdown()` 里的
@@ -279,6 +335,7 @@ Future<void> _bootstrap(
       // 先撤托盘图标：进程退出后 Windows 不会自动清掉通知区域里的残留图标，
       // 而且外层关窗收尾只有 3 秒总预算，必须排在最前面。
       if (bossKey != null) await step('tray', bossKey.shutdown);
+      await step('yaozhi-mpv', MpvExtension.instance.shutdown);
       // 再关独立播放器窗口：它有自己的 JVM/中继，必须在进程退出前收尾。
       await step('close-player-windows', closeAllStandalonePlayerWindows);
       await step('tvbus', TvBusService.instance.shutdown);
@@ -299,19 +356,34 @@ Future<void> _bootstrap(
       try {
         state.xunleiCloudService.dispose();
       } catch (_) {}
+      try {
+        await TvAssistSessionHost.instance.shutdown();
+      } catch (_) {}
       await step('relay', LocalRelay.instance.stop);
     };
   } else {
-    appShutdown = sourceService.shutdown;
+    appShutdown = () async {
+      await sourceService.shutdown();
+      await TvAssistSessionHost.instance.shutdown();
+    };
   }
 
   // 子窗口关闭后把历史/设置同步回主窗口（两个引擎不共享内存对象）。
   await registerMainPlayerWindowBridge(
-    onSync: state.reloadUserDataFromStore,
+    onSync: state.handleChildWindowSync,
     onSearch: (keyword) async => state.requestSearch(keyword),
-    onClosed: state.reloadUserDataFromStore,
+    onClosed: () async {
+      unawaited(LocalRelay.instance.trimStreamCache(rescan: true));
+      await state.handleChildWindowSync();
+    },
+    onViewerSync: state.handleChildWindowSync,
   );
 
+  if (rootBuilder == null &&
+      !kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.windows) {
+    installSpiderDriveLogin();
+  }
   runApp(KniephosApp(state: state, rootBuilder: rootBuilder));
   // 首帧之后才初始化托盘 / 老板键：此时窗口与消息循环都已就绪，
   // 原生托盘 API 才能安全调用（原因见上面 `bossKey` 处的注释）。

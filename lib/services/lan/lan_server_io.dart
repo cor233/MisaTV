@@ -4,7 +4,6 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../../core/logging/app_log.dart';
-import '../party/party_room.dart';
 import '../sync/sync_bundle.dart';
 import 'flow_payload.dart';
 
@@ -22,6 +21,7 @@ class LanServer {
     required this.snapshot,
     required this.apply,
     required this.onFlow,
+    this.onFlowProgress,
     this.devicePlatform = _defaultPlatform,
   });
 
@@ -35,13 +35,17 @@ class LanServer {
   final Future<SyncMergeReport> Function(SyncBundle) apply;
 
   /// 收到别的设备推来的流转时调用；返回 [FlowAck] 决定接受还是拒绝。
-  final Future<FlowAck> Function(FlowPayload payload) onFlow;
+  ///
+  /// [remoteHost] 是这次请求的来源地址：接收方退出播放后用它把进度回传回来。
+  final Future<FlowAck> Function(FlowPayload payload, String remoteHost) onFlow;
+
+  /// 收到接收方回传的播放进度（退出播放 / 播完时）。
+  final Future<void> Function(FlowProgress progress)? onFlowProgress;
 
   /// 平台标识（`windows` / `android` / `macos` …），供对端列表展示。
   final String Function() devicePlatform;
 
   /// 「一起看」房间（同一进程的房主直接读写这个对象）。
-  final PartyRoom party = PartyRoom();
 
   HttpServer? _server;
   int _port = 0;
@@ -77,29 +81,55 @@ class LanServer {
     final server = _server;
     _server = null;
     _port = 0;
-    party.clear();
     if (server != null) {
       await server.close(force: true);
       AppLog.i('lan', '局域网同步服务已停止');
     }
   }
 
-  /// 本机的局域网 IPv4 地址（用于界面展示，不含回环）。
+  /// 本机的局域网 IPv4 地址（用于界面展示与手动添加，不含回环）。
+  ///
+  /// Windows 上经常同时有 Hyper-V / VMware / WSL / VPN 虚拟网卡，直接取
+  /// `interfaces.first` 可能给出一个对方根本连不上的地址。这里过滤明显的
+  /// 虚拟网卡，并把 192.168 / 10 / 172.16-31 的家庭/办公网段排在前面。
   Future<List<String>> lanAddresses() async {
-    final out = <String>[];
+    final entries = <(String, String)>[];
     try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
         includeLoopback: false,
       );
       for (final item in interfaces) {
+        if (RegExp(
+          r'vEthernet|VMware|VirtualBox|Hyper-V|WSL|Docker|Tailscale|ZeroTier',
+          caseSensitive: false,
+        ).hasMatch(item.name)) {
+          continue;
+        }
         for (final address in item.addresses) {
           if (address.isLoopback) continue;
-          if (!out.contains(address.address)) out.add(address.address);
+          entries.add((item.name, address.address));
         }
       }
     } catch (_) {
       // 拿不到网卡列表时只展示 127.0.0.1。
+    }
+    int score(String ip) {
+      if (ip.startsWith('192.168.')) return 0;
+      if (ip.startsWith('10.')) return 1;
+      if (RegExp(r'^172\.(1[6-9]|2\d|3[01])\.').hasMatch(ip)) return 2;
+      if (ip.startsWith('169.254.')) return 4;
+      return 3;
+    }
+
+    entries.sort((a, b) {
+      final byScore = score(a.$2).compareTo(score(b.$2));
+      if (byScore != 0) return byScore;
+      return a.$2.compareTo(b.$2);
+    });
+    final out = <String>[];
+    for (final entry in entries) {
+      if (!out.contains(entry.$2)) out.add(entry.$2);
     }
     if (out.isEmpty) out.add('127.0.0.1');
     return out;
@@ -117,9 +147,10 @@ class LanServer {
           'app': 'MisaTV',
           'name': deviceName(),
           'schemaVersion': SyncBundle.schemaVersion,
-          'party': party.open,
           // 设备流转：对端据此判断是否可推送。
           'flow': true,
+          // 一起看已改走 Syncplay（公网服务器），本机不再提供 /party。
+          'party': false,
           'platform': devicePlatform(),
         });
       }
@@ -141,17 +172,37 @@ class LanServer {
         if (payload.url.trim().isEmpty || payload.vodName.trim().isEmpty) {
           return await _json(res, 400, {'error': '流转数据缺少 url 或片名'});
         }
+        // 来源地址一定可达（多网卡时自己挑的「本机地址」反而可能连不上），
+        // 接收方回传进度时直接用它。
+        final remoteHost = request.connectionInfo?.remoteAddress.address ?? '';
         AppLog.i(
           'lan',
-          '收到设备流转：来自 ${payload.fromDevice} 《${payload.vodName}》'
-              '第 ${payload.episodeIndex + 1} 集',
+          '收到设备流转：来自 ${payload.fromDevice} ($remoteHost) '
+              '《${payload.vodName}》第 ${payload.episodeIndex + 1} 集',
         );
-        final ack = await onFlow(payload);
+        final ack = await onFlow(payload, remoteHost);
         AppLog.i(
           'lan',
           '设备流转应答：${ack.accepted ? '已接受' : '已拒绝'} ${ack.message}',
         );
         return await _json(res, ack.accepted ? 200 : 409, ack.toJson());
+      }
+      if (path == '/flow-progress') {
+        // 接收方退出播放后把进度送回来：推送方的历史据此续上，否则永远停在
+        // 推出去那一刻。安全边界与 /flow 一致（只在局域网可达，不带凭据）。
+        if (request.method != 'POST') {
+          return await _json(res, 405, {'error': '流转进度需要 POST'});
+        }
+        final body = await _readJson(request);
+        if (body == null) {
+          return await _json(res, 400, {'error': '流转进度无法解析'});
+        }
+        final progress = FlowProgress.fromJson(body);
+        if (progress.vodName.trim().isEmpty) {
+          return await _json(res, 400, {'error': '流转进度缺少片名'});
+        }
+        await onFlowProgress?.call(progress);
+        return await _json(res, 200, {'accepted': true});
       }
       if (path == '/sync') {
         if (token().isNotEmpty && !_tokenMatches(request)) {
@@ -174,17 +225,13 @@ class LanServer {
             'history': report.historyAccepted,
             'favorites': report.favoritesChanged,
             'skips': report.skipsChanged,
+            'profileNames': report.profileNamesChanged,
           },
           'bundle': snapshot().toJson(),
         });
       }
-      if (path == '/party') {
-        final code = (request.uri.queryParameters['code'] ?? '').trim();
-        if (!party.open || code.isEmpty || code != party.code) {
-          return await _json(res, 403, {'error': '房间不存在或房间码不正确'});
-        }
-        return await _json(res, 200, party.toJson());
-      }
+      // 一起看已改走 Syncplay 公共服务器，本机不再提供 /party：
+      // 局域网房间模型（PartyRoom）随之删除，少一个暴露面。
       return await _json(res, 404, {'error': 'not found'});
     } catch (e) {
       AppLog.w('lan', '处理 ${request.method} $path 失败', e);
@@ -244,6 +291,21 @@ class LanServer {
 }
 
 /// 局域网客户端（观众 / 对端设备）。直连，不走系统代理。
+/// 归一对方设备地址：允许只填 `192.168.1.5:9979` 或带尾部斜杠。
+///
+/// 局域网同步与流转共用；一起看改走 Syncplay 后仍然需要它。
+String normalizeLanBase(String raw) {
+  var text = raw.trim();
+  if (text.isEmpty) return '';
+  if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(text)) {
+    text = 'http://$text';
+  }
+  while (text.endsWith('/')) {
+    text = text.substring(0, text.length - 1);
+  }
+  return text;
+}
+
 class LanClient {
   LanClient._();
 

@@ -1,11 +1,87 @@
-import 'dart:async';
+import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
+import '../../core/theme/app_theme.dart';
 import '../../models/vod.dart';
-import '../../services/discover/cover_images.dart';
 import 'hover_marquee_text.dart';
+import 'poster_image.dart';
 import 'secondary_long_press.dart';
+
+/// 封面和骨架共用相同的列宽与标题区，窗口缩放时图片保持 2:3。
+class PosterGridLayout {
+  PosterGridLayout(BuildContext context, double width, {int columns = 0})
+    : padding = AppTheme.pageGutter(width) {
+    final available = math.max(1.0, width - 2 * padding);
+    final count = columns >= 2
+        ? columns
+        : width < 310
+        ? 2
+        : math.max(3, ((available + 16) / 204).ceil());
+    final gap = math.min(width < 600 ? 12.0 : 16.0, available / count / 5);
+    final cardWidth = (available - (count - 1) * gap) / count;
+    final scaler = MediaQuery.textScalerOf(context);
+    captionHeight = math.max(
+      38.0,
+      12 + (scaler.scale(14) + scaler.scale(12)) * 1.35,
+    );
+    delegate = SliverGridDelegateWithFixedCrossAxisCount(
+      crossAxisCount: count,
+      mainAxisExtent: cardWidth * 1.5 + captionHeight,
+      crossAxisSpacing: gap,
+      mainAxisSpacing: width < 600 ? 16 : 24,
+    );
+  }
+
+  final double padding;
+  late final double captionHeight;
+  late final SliverGridDelegateWithFixedCrossAxisCount delegate;
+
+  Widget skeleton(BuildContext context) {
+    final color = Theme.of(context).colorScheme.surfaceContainerHighest
+        .withValues(alpha: 0.6);
+    return SliverGrid(
+      gridDelegate: delegate,
+      delegate: SliverChildBuilderDelegate(
+        (_, _) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: color,
+                  borderRadius: _posterRadius,
+                ),
+                child: const SizedBox.expand(),
+              ),
+            ),
+            SizedBox(
+              height: captionHeight,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const SizedBox(height: 10),
+                  FractionallySizedBox(
+                    widthFactor: 0.72,
+                    child: Container(height: 12, color: color),
+                  ),
+                  const SizedBox(height: 8),
+                  FractionallySizedBox(
+                    widthFactor: 0.46,
+                    child: Container(height: 8, color: color),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        childCount: delegate.crossAxisCount * 2,
+      ),
+    );
+  }
+}
+
+const _posterRadius = BorderRadius.all(Radius.circular(10));
 
 class PosterCard extends StatefulWidget {
   const PosterCard({
@@ -18,6 +94,7 @@ class PosterCard extends StatefulWidget {
     this.showSource = false,
     this.heroTag,
     this.badge = '',
+    this.captionHeight,
   });
 
   final VodItem item;
@@ -35,209 +112,215 @@ class PosterCard extends StatefulWidget {
   /// 右上角提醒徽标（如收藏有更新）；空 = 不显示。
   final String badge;
 
+  /// 首页与搜索页统一保留两行标题区，其他紧凑列表仍使用单行标题。
+  final double? captionHeight;
+
   @override
   State<PosterCard> createState() => _PosterCardState();
 }
 
 class _PosterCardState extends State<PosterCard> {
+  // 悬停和键盘焦点只改外框、遮罩与标题。慢图仍复用同一个图片子树。
+  final _active = ValueNotifier<bool>(false);
   bool _hover = false;
-
-  /// 源里缺图 / 坏图时，用豆瓣按片名补一张（结果按片名缓存，全屏共享）。
-  String? _fallbackUrl;
-  String _itemKey = '';
-  bool _lookupStarted = false;
-
-  /// 源封面加载失败 → 改用豆瓣兜底图。
-  bool _originalFailed = false;
-
-  String get _currentKey =>
-      '${widget.item.name}|${widget.item.year}|${widget.item.cleanPic}';
+  bool _focus = false;
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncItem();
-  }
-
-  @override
-  void didUpdateWidget(covariant PosterCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _syncItem();
-  }
-
-  void _syncItem() {
-    final key = _currentKey;
-    if (key != _itemKey) {
-      _itemKey = key;
-      _fallbackUrl = null;
-      _lookupStarted = false;
-      _originalFailed = false;
-    }
-    // 源里本来就没有封面：进屏即去豆瓣找，不必等占位图先闪一下。
-    if (widget.item.cleanPic.isEmpty) _startLookup();
-  }
-
-  void _startLookup() {
-    if (_lookupStarted || widget.item.name.trim().isEmpty) return;
-    _lookupStarted = true;
-    unawaited(_lookup());
-  }
-
-  Future<void> _lookup() async {
-    final key = _itemKey;
-    final url = await CoverImages.instance.resolve(
-      widget.item.name,
-      year: widget.item.year,
-    );
-    if (!mounted || key != _itemKey) return;
-    setState(() => _fallbackUrl = url);
-  }
-
-  /// 图片加载失败发生在 build 里：标脏与补图都推迟到这一帧之后。
-  void _handleImageError() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (!_originalFailed && widget.item.cleanPic.isNotEmpty) {
-        setState(() => _originalFailed = true);
-      }
-      _startLookup();
-    });
+  void dispose() {
+    _active.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final item = widget.item;
-    final usingOriginal = item.cleanPic.isNotEmpty && !_originalFailed;
-    // 豆瓣图床不带 Referer 会 418：源里直接给的豆瓣封面改走本地中继。
-    final originalUrl = doubanImageDisplayUrl(item.cleanPic);
-    final posterUrl = usingOriginal ? originalUrl : (_fallbackUrl ?? '');
-    final posterHeaders = usingOriginal && !isDoubanImageUrl(item.cleanPic)
-        ? item.picHeaders
-        : const <String, String>{};
-    final poster = ClipRRect(
-      borderRadius: BorderRadius.circular(16),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          _PosterImage(
-            url: posterUrl,
-            headers: posterHeaders,
-            name: item.name,
-            onError: _handleImageError,
-          ),
-          const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [Colors.transparent, Color(0x99000000)],
-                stops: [0.55, 1],
-              ),
-            ),
-          ),
-          if (item.year.isNotEmpty)
-            Positioned(left: 8, top: 8, child: _Badge(text: item.year)),
-          if (item.remarks.isNotEmpty)
-            Positioned(
-              left: 9,
-              right: 9,
-              bottom: 9,
-              child: Text(
-                item.remarks,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  shadows: [Shadow(blurRadius: 6, color: Colors.black54)],
+    final accent = AppTheme.accentForeground(theme.colorScheme);
+    final subtitle = [
+      if (item.year.isNotEmpty) item.year,
+      if (widget.showSource && item.sourceName.isNotEmpty)
+        item.sourceName
+      else ...[
+        if (item.type.isNotEmpty) item.type,
+        if (item.area.isNotEmpty) item.area,
+      ],
+    ].join(' · ');
+    final compact = widget.captionHeight == null;
+    final poster = Stack(
+      fit: StackFit.expand,
+      children: [
+        PosterImage(
+          name: item.name,
+          year: item.year,
+          sources: [(item.cleanPic, item.picHeaders)],
+          placeholder: _Placeholder(folder: item.isFolder),
+        ),
+        if (item.remarks.isNotEmpty)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: DecoratedBox(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Colors.transparent, Color(0xD9000000)],
                 ),
               ),
-            ),
-          if (widget.badge.isNotEmpty)
-            Positioned(
-              right: 8,
-              top: 8,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.primary,
-                  borderRadius: BorderRadius.circular(8),
-                ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(8, 20, 8, 7),
                 child: Text(
-                  widget.badge,
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w800,
-                    color: theme.colorScheme.onPrimary,
-                  ),
-                ),
-              ),
-            )
-          else if (widget.showSource && item.sourceName.isNotEmpty)
-            Positioned(
-              right: 8,
-              top: 8,
-              child: _Badge(text: item.sourceName, light: true),
-            ),
-          if (_hover)
-            Positioned.fill(
-              child: Container(
-                color: Colors.black.withValues(alpha: 0.18),
-                child: const Center(
-                  child: CircleAvatar(
-                    radius: 22,
-                    backgroundColor: Colors.white24,
-                    child: Icon(
-                      Icons.play_arrow_rounded,
-                      color: Colors.white,
-                      size: 30,
-                    ),
+                  item.remarks,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ),
             ),
-        ],
-      ),
+          ),
+        if (compact || widget.badge.isNotEmpty)
+          Positioned(
+            top: 6,
+            left: 6,
+            right: 6,
+            child: Row(
+              children: [
+                if (compact && subtitle.isNotEmpty)
+                  Flexible(child: _Badge(text: subtitle)),
+                if (widget.badge.isNotEmpty) ...[
+                  const Spacer(),
+                  Flexible(child: _Badge(text: widget.badge, highlight: true)),
+                ],
+              ],
+            ),
+          ),
+      ],
     );
 
-    final card = MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hover = true),
-      onExit: (_) => setState(() => _hover = false),
-      child: GestureDetector(
+    final card = Semantics(
+      button: true,
+      child: InkWell(
         onTap: widget.onTap,
         onLongPress: widget.onLongPress,
-        child: AnimatedScale(
-          scale: _hover ? 1.025 : 1,
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOut,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: widget.heroTag == null
-                    ? poster
-                    : Hero(tag: widget.heroTag!, child: poster),
+        onHover: (v) {
+          _hover = v;
+          _active.value = _hover || _focus;
+        },
+        onFocusChange: (v) {
+          _focus = v;
+          _active.value = _hover || _focus;
+        },
+        borderRadius: _posterRadius,
+        hoverColor: Colors.transparent,
+        focusColor: Colors.transparent,
+        child: ValueListenableBuilder<bool>(
+          valueListenable: _active,
+          child: poster,
+          builder: (context, active, posterChild) {
+            final posterArea = ClipRRect(
+              borderRadius: _posterRadius,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  posterChild!,
+                  if (active)
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        border: Border.all(
+                          color: theme.colorScheme.primary,
+                          width: 3,
+                        ),
+                        borderRadius: _posterRadius,
+                        color: Colors.black26,
+                      ),
+                      child: Center(
+                        child: CircleAvatar(
+                          backgroundColor: Colors.black54,
+                          radius: 22,
+                          child: Icon(
+                            item.isFolder
+                                ? Icons.folder_rounded
+                                : item.isAction
+                                ? Icons.open_in_new_rounded
+                                : Icons.play_arrow_rounded,
+                            color: Colors.white,
+                            size: 28,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (!compact && item.sameFromOtherSources > 0)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: _SourceCountLabel(
+                          count: item.sameFromOtherSources,
+                          onTap: widget.onShowSources,
+                        ),
+                      ),
+                    ),
+                ],
               ),
-              const SizedBox(height: 8),
-              HoverMarqueeText(
-                item.name,
-                maxLines: 2,
-                externalHover: _hover,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                  height: 1.25,
+            );
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: widget.heroTag == null
+                      ? posterArea
+                      : Hero(tag: widget.heroTag!, child: posterArea),
                 ),
-              ),
-              if (item.sameFromOtherSources > 0)
-                _SourceCountLabel(
-                  count: item.sameFromOtherSources,
-                  onTap: widget.onShowSources,
+                SizedBox(
+                  height: widget.captionHeight,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const SizedBox(height: 8),
+                      HoverMarqueeText(
+                        item.name,
+                        externalHover:
+                            active && !MediaQuery.disableAnimationsOf(context),
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: active ? accent : theme.colorScheme.onSurface,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          height: 1.3,
+                        ),
+                      ),
+                      if (!compact && subtitle.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontSize: 12,
+                            height: 1.3,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                      if (compact && item.sameFromOtherSources > 0)
+                        _SourceCountLabel(
+                          count: item.sameFromOtherSources,
+                          onTap: widget.onShowSources,
+                          compact: true,
+                        ),
+                    ],
+                  ),
                 ),
-            ],
-          ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -256,71 +339,20 @@ class _PosterCardState extends State<PosterCard> {
   }
 }
 
-class _PosterImage extends StatelessWidget {
-  const _PosterImage({
-    required this.url,
-    required this.headers,
-    required this.name,
-    this.onError,
-  });
-
-  final String url;
-  final Map<String, String> headers;
-  final String name;
-
-  /// 加载失败时通知卡片去豆瓣兜底。
-  final VoidCallback? onError;
-
-  @override
-  Widget build(BuildContext context) {
-    if (url.isEmpty) return _Placeholder(name: name);
-    return Image.network(
-      url,
-      fit: BoxFit.cover,
-      headers: headers.isEmpty ? null : headers,
-      filterQuality: FilterQuality.low,
-      // 卡片物理宽度约 170~380px（含高 DPI），按 320 解码即可，过大只是浪费内存
-      cacheWidth: 320,
-      errorBuilder: (_, _, _) {
-        onError?.call();
-        return _Placeholder(name: name);
-      },
-      loadingBuilder: (context, child, progress) {
-        if (progress == null) return child;
-        return _Placeholder(name: name);
-      },
-    );
-  }
-}
-
 class _Placeholder extends StatelessWidget {
-  const _Placeholder({required this.name});
-  final String name;
+  const _Placeholder({required this.folder});
+  final bool folder;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final accent = theme.colorScheme.primary;
-    return Container(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            accent.withValues(alpha: 0.32),
-            accent.withValues(alpha: 0.12),
-            theme.colorScheme.secondary.withValues(alpha: 0.2),
-          ],
-        ),
-      ),
+    final colors = Theme.of(context).colorScheme;
+    return ColoredBox(
+      color: colors.surfaceContainerHigh,
       child: Center(
-        child: Text(
-          name.isEmpty ? '?' : name.characters.first,
-          style: TextStyle(
-            fontSize: 34,
-            fontWeight: FontWeight.w800,
-            color: Colors.white.withValues(alpha: 0.75),
-          ),
+        child: Icon(
+          folder ? Icons.folder_outlined : Icons.movie_outlined,
+          size: 32,
+          color: colors.onSurfaceVariant.withValues(alpha: 0.55),
         ),
       ),
     );
@@ -328,58 +360,68 @@ class _Placeholder extends StatelessWidget {
 }
 
 class _SourceCountLabel extends StatelessWidget {
-  const _SourceCountLabel({required this.count, this.onTap});
+  const _SourceCountLabel({
+    required this.count,
+    this.onTap,
+    this.compact = false,
+  });
 
   final int count;
   final VoidCallback? onTap;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final row = Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(Icons.layers_rounded, size: 12, color: theme.colorScheme.primary),
-        const SizedBox(width: 4),
-        Text(
-          '另有 $count 个源',
-          style: theme.textTheme.labelSmall?.copyWith(
-            color: theme.colorScheme.primary,
-          ),
+    final label = '另有 $count 个源';
+    final child = compact
+        ? Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.labelSmall,
+          )
+        : Padding(
+            padding: const EdgeInsets.fromLTRB(6, 6, 6, 12),
+            child: _Badge(text: label),
+          );
+    if (onTap == null) return child;
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: compact ? 0 : 48),
+          child: child,
         ),
-      ],
-    );
-    // 没有回调时不能包 GestureDetector：opaque 命中区域会吞掉整张卡片的点击。
-    if (onTap == null) return row;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: onTap,
-      child: MouseRegion(cursor: SystemMouseCursors.click, child: row),
+      ),
     );
   }
 }
 
 class _Badge extends StatelessWidget {
-  const _Badge({required this.text, this.light = false});
+  const _Badge({required this.text, this.highlight = false});
   final String text;
-  final bool light;
+  final bool highlight;
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
       decoration: BoxDecoration(
-        color: light
-            ? Colors.white.withValues(alpha: 0.86)
-            : Colors.black.withValues(alpha: 0.55),
-        borderRadius: BorderRadius.circular(8),
+        color: highlight
+            ? colors.primary
+            : Colors.black.withValues(alpha: 0.75),
+        borderRadius: BorderRadius.circular(5),
       ),
       child: Text(
         text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: TextStyle(
-          fontSize: 10,
-          fontWeight: FontWeight.w700,
-          color: light ? Colors.black87 : Colors.white,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: highlight ? colors.onPrimary : Colors.white,
         ),
       ),
     );

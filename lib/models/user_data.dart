@@ -1,4 +1,5 @@
 import 'player_fit.dart';
+import 'windows_render.dart';
 
 class FavoriteItem {
   const FavoriteItem({
@@ -136,6 +137,7 @@ class HistoryItem {
     this.sourceKey = '',
     this.sourceName = '',
     this.vodId = '',
+    this.detailRequestId = '',
     this.pic = '',
     this.remarks = '',
     this.flag = '',
@@ -154,6 +156,7 @@ class HistoryItem {
   final String sourceKey;
   final String sourceName;
   final String vodId;
+  final String detailRequestId;
   final String pic;
   final String remarks;
   final String flag;
@@ -178,6 +181,9 @@ class HistoryItem {
   final int positionMs;
   final int durationMs;
 
+  String get detailLookupId =>
+      detailRequestId.isEmpty ? vodId : detailRequestId;
+
   double get progress =>
       durationMs <= 0 ? 0 : (positionMs / durationMs).clamp(0.0, 1.0);
 
@@ -188,6 +194,7 @@ class HistoryItem {
     'sourceKey': sourceKey,
     'sourceName': sourceName,
     'vodId': vodId,
+    if (detailRequestId.isNotEmpty) 'detailRequestId': detailRequestId,
     'pic': pic,
     'remarks': remarks,
     'flag': flag,
@@ -207,6 +214,7 @@ class HistoryItem {
     sourceKey: (j['sourceKey'] ?? '').toString(),
     sourceName: (j['sourceName'] ?? '').toString(),
     vodId: (j['vodId'] ?? '').toString(),
+    detailRequestId: (j['detailRequestId'] ?? '').toString(),
     pic: (j['pic'] ?? '').toString(),
     remarks: (j['remarks'] ?? '').toString(),
     flag: (j['flag'] ?? '').toString(),
@@ -240,6 +248,7 @@ class HistoryItem {
     sourceKey: sourceKey,
     sourceName: sourceName,
     vodId: vodId,
+    detailRequestId: detailRequestId,
     pic: pic,
     remarks: remarks,
     flag: flag ?? this.flag,
@@ -368,6 +377,39 @@ class ExternalPlayerEntry {
       );
 }
 
+/// 长按画面加速的可选倍率；0 表示关闭。
+const List<double> kHoldToSpeedRateChoices = <double>[
+  0,
+  1.25,
+  1.5,
+  1.75,
+  2,
+  2.5,
+  3,
+];
+
+/// 旧配置没有该字段时的默认值，保持原 1.5× 行为。
+const double kDefaultHoldToSpeedRate = 1.5;
+
+/// 坏值/旧值安全回退：只接受 [kHoldToSpeedRateChoices] 中的档位。
+double normalizeHoldToSpeedRate(Object? raw) {
+  final value = raw is num ? raw.toDouble() : null;
+  if (value == null || value.isNaN || value.isInfinite) {
+    return kDefaultHoldToSpeedRate;
+  }
+  for (final choice in kHoldToSpeedRateChoices) {
+    if ((choice - value).abs() < 0.001) return choice;
+  }
+  return kDefaultHoldToSpeedRate;
+}
+
+/// 档位展示文案：`关闭` / `1.5×`（去掉多余的尾随 0）。
+String holdToSpeedRateLabel(double rate) {
+  if (rate <= 0) return '关闭';
+  final text = rate.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  return '$text×';
+}
+
 class PlayerSettings {
   const PlayerSettings({
     this.speed = 1.0,
@@ -386,7 +428,7 @@ class PlayerSettings {
     this.bufferMinSec = 1.0,
     this.bufferMaxSec = 15.0,
     this.bufferTuned = false,
-    this.streamCache = false,
+    this.streamCache = true,
     this.streamCacheMb = 1024,
     this.fit = 'contain',
     this.jsWorkerPool = false,
@@ -397,11 +439,21 @@ class PlayerSettings {
     this.immersiveMode = false,
     this.immersiveFontScale = 1.0,
     this.popOutPlayer = false,
+    this.chromeOnMouseMove = true,
+    this.doubleTapPlayback = false,
+    this.holdToSpeedRate = kDefaultHoldToSpeedRate,
+    this.preloadNext = false,
     this.tmdbApiKey = '',
     this.tmdbReadToken = '',
     this.bossKey = kUnsetBossKey,
     this.autoLandscape = true,
     this.useFfmpeg = true,
+    this.tvRenderHeight = 0,
+    this.windowsRender = const WindowsRender(),
+    this.miniWindowDragAnywhere = false,
+    this.checkUpdatesOnStartup = true,
+    this.driveGuestLinks = false,
+    this.audioNormalize = false,
   });
   final double speed;
   final bool autoPlayNext;
@@ -411,6 +463,10 @@ class PlayerSettings {
   /// 封装与编码（与 FongMi/TV 同款解码能力），关掉则回落到系统 ExoPlayer。
   /// 桌面端始终使用 fvp，该开关仅影响安卓。
   final bool useFfmpeg;
+
+  /// TV 版 SurfaceView 的渲染上限，0 保留视频原始尺寸。
+  final int tvRenderHeight;
+  final WindowsRender windowsRender;
 
   /// 播放失败时自动换线路；当前源线路耗尽后搜索其他源的相同片名。
   final bool autoSwitchLine;
@@ -445,6 +501,27 @@ class PlayerSettings {
   /// false = 与现在一样嵌入软件主界面。沉浸观影模式下不生效。
   final bool popOutPlayer;
 
+  /// 鼠标移动就唤出播放器控制栏（顶栏 + 底栏），静止一段时间后自动收起。
+  ///
+  /// 关掉则回到旧行为：必须单击画面才唤出控制栏。默认开启——无边框播放器窗口
+  /// 只有顶栏能拖动窗口，单击才能看到顶栏等于「想移动窗口得先点一下」。
+  final bool chromeOnMouseMove;
+  final bool doubleTapPlayback;
+
+  /// 长按画面时的临时播放倍率；0 = 关闭长按加速。默认 1.5×。
+  ///
+  /// 与普通倍速（[speed]）、按剧倍速记忆完全分开：只在本次按住期间临时
+  /// 提速，松手/取消后恢复原倍率；只升不降，普通倍速更高时保持原速。
+  final double holdToSpeedRate;
+  final bool preloadNext;
+
+  /// 小窗模式下允许**按住画面**直接拖动窗口（默认关）。
+  ///
+  /// 关掉保持现状：只有顶栏能拖窗口。开启后小窗里按住画面即可挪位置，
+  /// 代价是小窗里画面上的左右滑动（调进度 / 音量）会被窗口拖动接管。
+  final bool miniWindowDragAnywhere;
+  final bool checkUpdatesOnStartup;
+
   /// [popOutPlayer] 的实际生效值：沉浸观影模式是独占全屏的大屏布局，
   /// 此时独立窗口一律不弹（设置本身保留，退出沉浸后自动恢复）。
   bool get effectivePopOutPlayer => popOutPlayer && !immersiveMode;
@@ -460,6 +537,19 @@ class PlayerSettings {
   /// 老板键：暂停视频并隐藏到托盘 / 原样恢复；见 [kBossKeyShortcuts]。
   /// `off` = 关闭；沉浸观影模式下不生效。
   final String bossKey;
+
+  /// 网盘「免登录直链」（默认关，用户在功能页手动开启）。
+  ///
+  /// 开启后，没有绑定夸克 / UC 账号时也能解析分享并播放（游客态取链，
+  /// 只读分享、不转存）。游客直链限速更狠且随时可能失效，所以默认关闭。
+  final bool driveGuestLinks;
+
+  /// 音量标准化与峰值保护（默认关）。
+  ///
+  /// 只在真正支持音频滤镜的内核生效：Windows 桌面 fvp/libmdk 通过
+  /// `audio.avfilter`（loudnorm + alimiter）处理；不支持的平台不显示开关。
+  /// 处理的是播放输出，不改写文件，也不改用户音量/静音值。
+  final bool audioNormalize;
 
   String get defaultCustomPlayerPathValue =>
       defaultCustomPlayerPath(defaultPlayer);
@@ -492,15 +582,27 @@ class PlayerSettings {
     bool? immersiveMode,
     double? immersiveFontScale,
     bool? popOutPlayer,
+    bool? chromeOnMouseMove,
+    bool? doubleTapPlayback,
+    double? holdToSpeedRate,
+    bool? preloadNext,
+    bool? miniWindowDragAnywhere,
+    bool? checkUpdatesOnStartup,
     String? tmdbApiKey,
     String? tmdbReadToken,
     String? bossKey,
     bool? autoLandscape,
     bool? useFfmpeg,
+    int? tvRenderHeight,
+    WindowsRender? windowsRender,
+    bool? driveGuestLinks,
+    bool? audioNormalize,
   }) => PlayerSettings(
     speed: speed ?? this.speed,
     autoLandscape: autoLandscape ?? this.autoLandscape,
     useFfmpeg: useFfmpeg ?? this.useFfmpeg,
+    tvRenderHeight: tvRenderHeight ?? this.tvRenderHeight,
+    windowsRender: windowsRender ?? this.windowsRender,
     autoPlayNext: autoPlayNext ?? this.autoPlayNext,
     autoSwitchLine: autoSwitchLine ?? this.autoSwitchLine,
     magnetDownloadDir: magnetDownloadDir ?? this.magnetDownloadDir,
@@ -527,9 +629,20 @@ class PlayerSettings {
     immersiveMode: immersiveMode ?? this.immersiveMode,
     immersiveFontScale: immersiveFontScale ?? this.immersiveFontScale,
     popOutPlayer: popOutPlayer ?? this.popOutPlayer,
+    chromeOnMouseMove: chromeOnMouseMove ?? this.chromeOnMouseMove,
+    doubleTapPlayback: doubleTapPlayback ?? this.doubleTapPlayback,
+    holdToSpeedRate: normalizeHoldToSpeedRate(
+      holdToSpeedRate ?? this.holdToSpeedRate,
+    ),
+    preloadNext: preloadNext ?? this.preloadNext,
+    miniWindowDragAnywhere:
+        miniWindowDragAnywhere ?? this.miniWindowDragAnywhere,
+    checkUpdatesOnStartup: checkUpdatesOnStartup ?? this.checkUpdatesOnStartup,
     tmdbApiKey: tmdbApiKey ?? this.tmdbApiKey,
     tmdbReadToken: tmdbReadToken ?? this.tmdbReadToken,
     bossKey: normalizeBossKey(bossKey ?? this.bossKey),
+    driveGuestLinks: driveGuestLinks ?? this.driveGuestLinks,
+    audioNormalize: audioNormalize ?? this.audioNormalize,
   );
 
   /// m3u8 去广告（默认关；只在点播清单上生效）。
@@ -555,6 +668,24 @@ class PlayerSettings {
 
   /// 边播边缓存容量上限（MB），超出按最久未用淘汰。
   final int streamCacheMb;
+
+  /// 下载管理页允许细调容量，两个播放设置入口也要显示当前的自定义值。
+  List<({String label, int value})> get streamCacheOptions {
+    final sizes = {
+      128,
+      256,
+      512,
+      1024,
+      2048,
+      4096,
+      8192,
+      streamCacheMb,
+    }.toList()..sort();
+    return [
+      for (final mb in sizes)
+        (label: mb % 1024 == 0 ? '${mb ~/ 1024} GB' : '$mb MB', value: mb),
+    ];
+  }
 
   /// JS 蜘蛛并行（实验，默认关）：开启后最多 3 只 QuickJS 执行器，
   /// 多 JS 源搜索/浏览不用再排同一个 isolate 的队。
@@ -588,6 +719,8 @@ class PlayerSettings {
     'speed': speed,
     'autoLandscape': autoLandscape,
     'useFfmpeg': useFfmpeg,
+    if (tvRenderHeight != 0) 'tvRenderHeight': tvRenderHeight,
+    'windowsRender': windowsRender.toJson(),
     'autoPlayNext': autoPlayNext,
     'autoSwitchLine': autoSwitchLine,
     'magnetDownloadDir': magnetDownloadDir,
@@ -614,9 +747,17 @@ class PlayerSettings {
     'immersiveMode': immersiveMode,
     'immersiveFontScale': immersiveFontScale,
     'popOutPlayer': popOutPlayer,
+    'chromeOnMouseMove': chromeOnMouseMove,
+    'doubleTapPlayback': doubleTapPlayback,
+    'holdToSpeedRate': holdToSpeedRate,
+    'preloadNext': preloadNext,
+    'miniWindowDragAnywhere': miniWindowDragAnywhere,
+    'checkUpdatesOnStartup': checkUpdatesOnStartup,
     'tmdbApiKey': tmdbApiKey,
     'tmdbReadToken': tmdbReadToken,
     'bossKey': bossKey,
+    'driveGuestLinks': driveGuestLinks,
+    'audioNormalize': audioNormalize,
   };
 
   factory PlayerSettings.fromJson(Map<String, dynamic> j) {
@@ -629,6 +770,12 @@ class PlayerSettings {
       speed: (j['speed'] as num?)?.toDouble() ?? 1.0,
       autoLandscape: (j['autoLandscape'] as bool?) ?? true,
       useFfmpeg: (j['useFfmpeg'] as bool?) ?? true,
+      tvRenderHeight: switch (j['tvRenderHeight']) {
+        720 => 720,
+        1080 => 1080,
+        _ => 0,
+      },
+      windowsRender: WindowsRender.fromJson(j['windowsRender']),
       autoPlayNext: (j['autoPlayNext'] as bool?) ?? true,
       autoSwitchLine: (j['autoSwitchLine'] as bool?) ?? false,
       magnetDownloadDir: (j['magnetDownloadDir'] ?? '').toString().trim(),
@@ -662,7 +809,7 @@ class PlayerSettings {
           .clamp(1.0, 120.0)
           .toDouble(),
       bufferTuned: tuned,
-      streamCache: (j['streamCache'] as bool?) ?? false,
+      streamCache: (j['streamCache'] as bool?) ?? true,
       streamCacheMb: ((j['streamCacheMb'] as num?)?.toInt() ?? 1024)
           .clamp(128, 16384)
           .toInt(),
@@ -680,9 +827,21 @@ class PlayerSettings {
           .clamp(1.0, 1.5)
           .toDouble(),
       popOutPlayer: (j['popOutPlayer'] as bool?) ?? false,
+      // 旧配置没有这一项：按新默认（移动鼠标即唤出）处理。
+      chromeOnMouseMove: (j['chromeOnMouseMove'] as bool?) ?? true,
+      doubleTapPlayback: (j['doubleTapPlayback'] as bool?) ?? false,
+      holdToSpeedRate: normalizeHoldToSpeedRate(j['holdToSpeedRate']),
+      preloadNext: (j['preloadNext'] as bool?) ?? false,
+      // 默认关：保持「只有顶栏能拖窗口」的现状，避免误触。
+      miniWindowDragAnywhere: (j['miniWindowDragAnywhere'] as bool?) ?? false,
+      checkUpdatesOnStartup: j['checkUpdatesOnStartup'] != false,
       tmdbApiKey: (j['tmdbApiKey'] ?? '').toString().trim(),
       tmdbReadToken: (j['tmdbReadToken'] ?? '').toString().trim(),
       bossKey: normalizeBossKey((j['bossKey'] ?? '').toString()),
+      // 旧配置没有这一项：保持关闭，由用户在功能页显式开启。
+      driveGuestLinks: (j['driveGuestLinks'] as bool?) ?? false,
+      // 旧配置没有这一项：默认关闭，避免改变既有听感。
+      audioNormalize: (j['audioNormalize'] as bool?) ?? false,
     );
   }
 }

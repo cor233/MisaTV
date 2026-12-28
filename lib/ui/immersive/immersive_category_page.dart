@@ -1,9 +1,11 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../models/site_config.dart';
 import '../../models/vod.dart';
+import '../../services/jar_spider/spider_failure.dart';
 import 'immersive_metrics.dart';
+import 'immersive_remote_scope.dart';
 import 'immersive_widgets.dart';
 
 /// 沉浸观影分类浏览：大屏网格 + 换页。
@@ -64,7 +66,7 @@ class _ImmersiveCategoryPageState extends State<ImmersiveCategoryPage> {
       if (!mounted || seq != _seq) return;
       setState(() {
         _loading = false;
-        _error = '$e';
+        _error = classifySpiderFailure(e).message;
       });
     }
   }
@@ -97,7 +99,10 @@ class _ImmersiveCategoryPageState extends State<ImmersiveCategoryPage> {
   bool get _canNext => !_loading && (_pageCount <= 0 || _page < _pageCount);
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      ImmersiveRemoteScope(child: _buildPage(context));
+
+  Widget _buildPage(BuildContext context) {
     final theme = immersiveTheme(context);
     final m = ImmersiveMetrics.of(context);
     final horizontal = m.wideGutter;
@@ -213,7 +218,7 @@ class _ImmersiveCategoryPageState extends State<ImmersiveCategoryPage> {
                     maxCrossAxisExtent: m.posterMaxExtent,
                     mainAxisExtent: m.categoryCardExtent,
                     crossAxisSpacing: 20,
-                    mainAxisSpacing: 22,
+                    mainAxisSpacing: 20,
                   ),
                   delegate: SliverChildBuilderDelegate((context, index) {
                     final item = _items[index];

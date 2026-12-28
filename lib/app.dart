@@ -1,10 +1,16 @@
-import 'package:flutter/material.dart';
+import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_localizations/flutter_localizations.dart'
+    show GlobalWidgetsLocalizations;
 
+import 'core/app_variant.dart';
 import 'core/platform/window_service.dart';
 import 'core/theme/app_theme.dart';
 import 'state/app_state.dart';
+import 'ui/immersive/tv_assist_page.dart';
+import 'ui/pages/player/android_video_release.dart';
 import 'ui/shell/app_shell.dart';
 import 'ui/widgets/app_backdrop.dart';
 import 'ui/widgets/app_title_bar.dart';
@@ -85,6 +91,66 @@ class _AppTitleBarObserver extends NavigatorObserver {
 
 final NavigatorObserver _titleBarObserver = _AppTitleBarObserver();
 
+/// 业务数据变化仍通过 AppScope 通知页面，只有窗口配置变化才重建 MaterialApp。
+class WindowSettingsBuilder extends StatefulWidget {
+  const WindowSettingsBuilder({
+    super.key,
+    required this.state,
+    required this.builder,
+  });
+
+  final AppState state;
+  final WidgetBuilder builder;
+
+  @override
+  State<WindowSettingsBuilder> createState() => _WindowSettingsBuilderState();
+}
+
+class _WindowSettingsBuilderState extends State<WindowSettingsBuilder> {
+  (Color, ThemeMode, bool, bool) get _settings {
+    final app = widget.state;
+    return (
+      app.accentColor,
+      app.themeMode,
+      app.playerSettings.immersiveMode,
+      app.playerSettings.checkUpdatesOnStartup,
+    );
+  }
+
+  late (Color, ThemeMode, bool, bool) _previous;
+
+  @override
+  void initState() {
+    super.initState();
+    _previous = _settings;
+    widget.state.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(WindowSettingsBuilder oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != widget.state) {
+      oldWidget.state.removeListener(_changed);
+      widget.state.addListener(_changed);
+    }
+    _previous = _settings;
+  }
+
+  void _changed() {
+    final next = _settings;
+    if (_previous != next) setState(() => _previous = next);
+  }
+
+  @override
+  void dispose() {
+    widget.state.removeListener(_changed);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context);
+}
+
 class KniephosApp extends StatelessWidget {
   const KniephosApp({super.key, required this.state, this.rootBuilder});
 
@@ -104,9 +170,9 @@ class KniephosApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return AppScope(
       state: state,
-      child: AnimatedBuilder(
-        animation: state,
-        builder: (context, _) {
+      child: WindowSettingsBuilder(
+        state: state,
+        builder: (context) {
           final seed = state.accentColor;
           return MaterialApp(
             title: 'MisaTV',
@@ -119,6 +185,9 @@ class KniephosApp extends StatelessWidget {
             localizationsDelegates: const [
               GlobalMaterialLocalizations.delegate,
               GlobalWidgetsLocalizations.delegate,
+              // 必须用 cupertino_ui 的实现：该包定义了独立的 CupertinoLocalizations
+              // 类型，flutter_localizations 的同名类与之不兼容，替换后 macOS/iOS 的
+              // Cupertino 菜单会静默回落成英文默认值（见 ADR 002）。
               GlobalCupertinoLocalizations.delegate,
             ],
             // 自绘标题栏放在 Navigator 之上：页面与弹窗都不会盖住窗口按钮。
@@ -136,7 +205,9 @@ class KniephosApp extends StatelessWidget {
                     ValueListenableBuilder<bool>(
                       valueListenable: appTitleBarVisible,
                       builder: (context, visible, _) =>
-                          visible && !state.playerSettings.immersiveMode
+                          visible &&
+                              !state.playerSettings.immersiveMode &&
+                              !kMisaTv
                           ? const AppTitleBar()
                           : const SizedBox.shrink(),
                     ),
@@ -144,24 +215,45 @@ class KniephosApp extends StatelessWidget {
                   ],
                 ),
               );
-              if (state.playerSettings.immersiveMode) {
+              if (state.playerSettings.immersiveMode || kMisaTv) {
                 // 大屏模式：Esc / 遥控器返回先 pop 二级页面，根页面交给外壳回首页。
+                // TV 版整包只有沉浸界面，必须同样拿到全局返回键。
                 frame = CallbackShortcuts(
                   bindings: <ShortcutActivator, VoidCallback>{
-                    const SingleActivator(LogicalKeyboardKey.escape):
-                        _handleImmersiveBack,
-                    const SingleActivator(LogicalKeyboardKey.browserBack):
-                        _handleImmersiveBack,
-                    const SingleActivator(LogicalKeyboardKey.gameButtonB):
-                        _handleImmersiveBack,
+                    const SingleActivator(
+                      LogicalKeyboardKey.escape,
+                      includeRepeats: false,
+                    ): _handleImmersiveBack,
+                    const SingleActivator(
+                      LogicalKeyboardKey.browserBack,
+                      includeRepeats: false,
+                    ): _handleImmersiveBack,
+                    const SingleActivator(
+                      LogicalKeyboardKey.gameButtonB,
+                      includeRepeats: false,
+                    ): _handleImmersiveBack,
                   },
                   child: frame,
                 );
               }
-              return windowFrame(frame);
+              // 已连接手机协助时，顶层显示“仍在被控制 + 本机结束”入口；
+              // 面板在前台或未连接时该层为零尺寸，不影响其它页面布局。
+              final layered = Stack(
+                fit: StackFit.expand,
+                children: [frame, const TvAssistControlBanner()],
+              );
+              if (!kIsWeb &&
+                  !kMisaTv &&
+                  defaultTargetPlatform == TargetPlatform.android) {
+                return AndroidVideoReturnFrame(child: layered);
+              }
+              return windowFrame(layered);
             },
             // 启动后检查 GitHub release，有新版本就弹窗（见 UpdateGate）。
-            home: UpdateGate(child: rootBuilder?.call() ?? const AppShell()),
+            home: UpdateGate(
+              enabled: state.playerSettings.checkUpdatesOnStartup,
+              child: rootBuilder?.call() ?? const AppShell(),
+            ),
           );
         },
       ),

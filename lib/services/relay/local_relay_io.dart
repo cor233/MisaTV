@@ -13,13 +13,17 @@ import '../artwork/tmdb_network.dart';
 import '../drive/baidu_native.dart';
 import '../live/live_ua_policy.dart';
 import '../drive/drive_descriptor.dart';
+import '../drive/quark_guest.dart';
 import '../drive/quark_native.dart';
+import '../drive/uc_guest.dart';
 import '../drive/uc_native.dart';
 import '../spider_debug/spider_debug_service.dart';
 import '../torrent/bt_stream.dart';
 import 'm3u8_purify.dart';
+import 'play_response_watch.dart';
 import 'play_seek_probe.dart';
 import 'play_speed_meter.dart';
+import 'playback_start.dart';
 import 'relay_access.dart';
 import 'relay_origin.dart';
 import 'stream_cache_io.dart';
@@ -33,6 +37,20 @@ import 'stream_cache_io.dart';
 class LocalRelay {
   LocalRelay._();
   static final LocalRelay instance = LocalRelay._();
+
+  // 一条直播线路独占客户端和随机本地端口，既不修改全局代理，也不共享
+  // 网盘凭据或点播缓存。只接收本次播放登记过的目标，切台时整体关闭。
+  bool _liveOnly = false;
+  static Future<LocalRelay> forLive(HttpClient client) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final relay = LocalRelay._()
+      .._liveOnly = true
+      .._server = server
+      .._port = server.port
+      .._client = client;
+    server.listen(relay._handle, onError: (Object _) {});
+    return relay;
+  }
 
   static const _playTotalSizesMax = 256;
   final Map<String, int> _playTotalSizes = {};
@@ -52,6 +70,10 @@ class LocalRelay {
   String _fileRoot = '';
   Map<String, String> Function() _driveTokens = () => const {};
 
+  /// 网盘「免登录直链」是否开启（功能页开关）。开启后 `do=pan` 在账号链路
+  /// 失败 / 未绑定账号时会再试一次游客取链。
+  bool Function() _guestDriveEnabled = () => false;
+
   /// TVBus Go 引擎的 `/tvbus` 配置内容（直播源的 `core.resp`）。
   String Function()? tvbusConfig;
   List<dynamic> Function() _rules = () => const [];
@@ -62,8 +84,14 @@ class LocalRelay {
   /// 当前常驻取流 JVM 的宿主代理端口（`/proxy?do=hmys` 等壳路由要转发给它）。
   int Function() _jvmProxyPort = () => 0;
 
+  /// 猫源 Node 进程当前监听的端口：按猫源 id 取（进程没起来时由回调顺手拉起）。
+  Future<int> Function(String id)? _catVodPort;
+
   /// 边播边缓存的磁盘实现；未启用 / 未配置目录时为 null。
   StreamDiskCache? _streamCache;
+
+  /// 当前档案：完整视频缓存条目带上 owner，下载页按成员展示/保留。
+  String Function()? cacheOwnerProvider;
 
   /// `/img` 的封面磁盘缓存：跨启动复用，避免每次打开都重新下载 200KB 图。
   ///
@@ -221,102 +249,204 @@ class LocalRelay {
 
   void _unregisterPlaySession(int id) => _playSessions.remove(id);
 
-  /// 主动释放正在进行的 `/play` 转发。
-  ///
-  /// [keepUrl] 非空时保留地址与之相同的会话（播放器刚切过去的那条），其余
-  /// 全部取消。返回被取消的会话数。
-  /// 把一条 `/play` 的上游响应体转发给播放器，并登记成可取消的会话。
-  ///
-  /// 三个结束条件，谁先到谁收尾：
-  ///   1. 上游读完（正常结束）→ 注销会话；
-  ///   2. 播放器断开（`res.done` 完成）→ 取消上游订阅、丢掉未读字节；
-  ///   3. 外部调 [releasePlaySessions] → 走同一条取消路径。
+  /// 转发已发出响应头的媒体流。仅在上游提前断开时补一次缺失区间，
+  /// 不能把播放器切集、关闭或拖动导致的下游断开当作上游故障。
   Future<void> _forwardPlayBody(
     HttpResponse res,
     HttpClientResponse upstream,
-    String target,
-  ) async {
-    final completer = Completer<void>();
-    StreamSubscription<List<int>>? sub;
-
-    /// 上游已经读完（正常结束 / 上游报错）。这只表示「没有更多数据」，
-    /// **不代表外部不能再要求取消** —— 两者是独立状态。
-    var finished = false;
-
-    /// 已经执行过取消。防止 `res.done` 与 `releasePlaySessions()` 重复取消。
+    String target, {
+    required StreamCacheWriter? writer,
+    required StreamBlockWriter? blocks,
+    required Future<HttpClientResponse?> Function(int) resume,
+    int? joinedLength,
+  }) async {
+    final expected = joinedLength ?? upstream.contentLength;
+    var pieceEnd = upstream.contentLength;
+    var written = 0;
     var cancelled = false;
+    var retried = false;
+    var failed = false;
+    StreamSubscription<List<int>>? input;
+    final body = StreamController<List<int>>();
+    body.onPause = () => input?.pause();
+    body.onResume = () => input?.resume();
 
-    void completeOnce() {
-      if (!completer.isCompleted) completer.complete();
-    }
-
-    /// 上游正常结束 / 报错收尾。
-    void finish() {
-      if (finished) return;
-      finished = true;
-      completeOnce();
-    }
-
-    /// 立即停止转发并释放上游连接。
-    ///
-    /// ★ 这个函数**不看 [finished]**。原实现 `if (closed) return` 把「上游读完」
-    ///   和「外部要求取消」混成一个标志，导致播放器已经读完当前分片时
-    ///   `releasePlaySessions()` 变成空操作 —— 实测 2026-11-18 14:09：
-    ///   日志写了「释放 1 条旧播放会话」，2 毫秒后那条直链还在发新请求。
-    Future<void> cancelUpstream() async {
-      if (cancelled) return;
+    void cancel() {
+      if (cancelled || body.isClosed) return;
       cancelled = true;
+      unawaited(input?.cancel().catchError((_) {}));
+      unawaited(body.close());
+    }
+
+    final id = _registerPlaySession(target, cancel);
+    unawaited(res.done.then<void>((_) => cancel(), onError: (_) => cancel()));
+
+    late void Function(HttpClientResponse) attach;
+    Future<void> finish({bool error = false}) async {
+      if (cancelled || body.isClosed) return;
+      input = null;
+      final nextPiece = joinedLength != null && !error && written == pieceEnd;
+      if (written < expected && (nextPiece || !retried)) {
+        if (!nextPiece) retried = true;
+        try {
+          final next = await resume(written);
+          if (next != null) {
+            if (cancelled) {
+              await next.listen(null).cancel();
+              return;
+            }
+            if (!nextPiece) {
+              AppLog.i('relay', '/play 补取剩余区间 offset=$written total=$expected');
+            }
+            pieceEnd = written + next.contentLength;
+            attach(next);
+            return;
+          }
+        } catch (_) {
+          // 重试失败后终止当前响应，不将错误页或不匹配的数据拼到播放器。
+        }
+      }
+      if (cancelled) return;
+      failed = error || (expected >= 0 && written != expected);
+      if (failed) {
+        AppLog.w('relay', '/play 上游提前中断 received=$written expected=$expected');
+      }
+      await body.close();
+    }
+
+    attach = (response) {
+      input = response.listen(
+        (chunk) {
+          if (cancelled) return;
+          written += chunk.length;
+          writer?.add(chunk);
+          blocks?.add(chunk);
+          PlaySpeedMeter.instance.add(chunk.length);
+          body.add(chunk);
+        },
+        onError: (Object _) => unawaited(finish(error: true)),
+        onDone: () => unawaited(finish()),
+        cancelOnError: true,
+      );
+      if (body.isPaused) input!.pause();
+    };
+
+    try {
+      body.onCancel = cancel;
+      body.onListen = () => attach(upstream);
+      await res.addStream(body.stream);
+      await res.close();
+      if (!cancelled && !failed) {
+        await writer?.commit();
+        await blocks?.finish();
+        return;
+      }
+    } catch (_) {
+      cancel();
       try {
-        await sub?.cancel();
-      } catch (_) {
-        // 已断开
-      }
-      // 上游没读完就断开时必须 drain：否则这条连接会带着未读字节回到
-      // keep-alive 池，下次请求写进这条死管道后永远等不到响应。
-      if (!finished) {
-        try {
-          await upstream.drain<void>().timeout(const Duration(seconds: 2));
-        } catch (_) {
-          // 超时 / 已断开都无所谓：HttpClient 会丢弃这条连接
-        }
-      }
-      finished = true;
-      completeOnce();
+        await res.close();
+      } catch (_) {}
+    } finally {
+      _unregisterPlaySession(id);
     }
+    await writer?.abort();
+  }
 
-    final id = _registerPlaySession(target, () {
-      unawaited(cancelUpstream());
-    });
+  static final _byteRange = RegExp(
+    r'^bytes\s+(\d+)-(\d+)/(\d+)$',
+    caseSensitive: false,
+  );
 
-    // 播放器断开 / 响应关闭时 `res.done` 会完成，据此提前收掉上游，
-    // 不必等整段 32MB 读完。
-    void onPlayerGone() {
-      if (!cancelled) unawaited(cancelUpstream());
+  /// 原响应可能本来就是一个非零起点的 206。续传的偏移量必须相对原文件。
+  Future<HttpClientResponse?> _resumePlayBody({
+    required HttpClientResponse original,
+    required int written,
+    required String target,
+    required String finalUrl,
+    required Map<String, String> headers,
+    required String provider,
+    required bool guardPrivate,
+    int? joinedLength,
+  }) async {
+    final length = original.contentLength;
+    final requestedLength = joinedLength ?? length;
+    if (requestedLength <= written ||
+        _responseHeader(
+          original,
+          HttpHeaders.contentEncodingHeader,
+        ).isNotEmpty ||
+        !_cacheableContentType(_responseContentType(original))) {
+      return null;
     }
-
-    unawaited(
-      res.done.then((_) => onPlayerGone()).catchError((Object _) {
-        onPlayerGone();
-      }),
+    var start = 0;
+    var total = length;
+    if (original.statusCode == 206) {
+      final match = _byteRange.firstMatch(
+        _responseHeader(original, HttpHeaders.contentRangeHeader),
+      );
+      if (match == null) return null;
+      start = int.parse(match[1]!);
+      total = int.parse(match[3]!);
+      if (int.parse(match[2]!) != start + length - 1 ||
+          start + length > total) {
+        return null;
+      }
+    } else if (original.statusCode != 200 ||
+        _responseHeader(original, HttpHeaders.contentRangeHeader).isNotEmpty) {
+      return null;
+    }
+    final first = start + written;
+    final last = joinedLength == null
+        ? start + length - 1
+        : min(start + requestedLength - 1, first + _mp4ReadBytes - 1);
+    final tag = _responseHeader(original, HttpHeaders.etagHeader);
+    final modified = _responseHeader(original, HttpHeaders.lastModifiedHeader);
+    final validator = tag.startsWith('"') ? tag : modified;
+    final retryHeaders = Map<String, String>.of(headers);
+    if (validator.isNotEmpty) {
+      _setHeader(retryHeaders, HttpHeaders.ifRangeHeader, validator);
+    }
+    final next = await _openPlayWithSession(
+      target,
+      method: 'GET',
+      headers: retryHeaders,
+      range: 'bytes=$first-$last',
+      provider: provider,
     );
-
-    sub = upstream.listen(
-      (chunk) {
-        if (cancelled) return;
-        PlaySpeedMeter.instance.add(chunk.length);
-        try {
-          res.add(chunk);
-        } catch (_) {
-          // 播放器已断开：res.done 回调会收尾
-        }
-      },
-      onError: (Object _) => finish(),
-      onDone: finish,
-      cancelOnError: true,
+    final response = next.response;
+    final range = _byteRange.firstMatch(
+      _responseHeader(response, HttpHeaders.contentRangeHeader),
     );
-
-    await completer.future;
-    _unregisterPlaySession(id);
+    // 本机代理可能把 8 MiB 请求截成 1 MiB。只在分段拼接时允许连续短片，
+    // 每次必须前进至少一字节，下一段由实际收到的字节数确定起点。
+    final returnedLast = int.tryParse(range?[2] ?? '') ?? -1;
+    final allowShortPiece =
+        joinedLength != null &&
+        RelayAccessPolicy.isLocalProxyMp4(Uri.tryParse(target));
+    if (response.statusCode != 206 ||
+        (guardPrivate && RelayAccessPolicy.isPrivateTarget(next.finalUrl)) ||
+        (validator.isEmpty && next.finalUrl != finalUrl) ||
+        range == null ||
+        range[1] != '$first' ||
+        returnedLast < first ||
+        returnedLast > last ||
+        (!allowShortPiece && returnedLast != last) ||
+        range[3] != '$total' ||
+        response.contentLength != returnedLast - first + 1 ||
+        _responseHeader(
+          response,
+          HttpHeaders.contentEncodingHeader,
+        ).isNotEmpty ||
+        !_cacheableContentType(_responseContentType(response)) ||
+        (tag.isNotEmpty &&
+            tag != _responseHeader(response, HttpHeaders.etagHeader)) ||
+        (modified.isNotEmpty &&
+            modified !=
+                _responseHeader(response, HttpHeaders.lastModifiedHeader))) {
+      await response.listen(null).cancel();
+      return null;
+    }
+    return response;
   }
 
   int releasePlaySessions({String? keepUrl}) {
@@ -374,19 +504,23 @@ class LocalRelay {
     String Function(String id)? davAuth,
     BtStreamSource? Function()? btSource,
     int Function()? jvmProxyPort,
+    Future<int> Function(String id)? catVodPort,
     String Function()? cacheDir,
     bool Function()? cacheEnabled,
     int Function()? cacheLimitMb,
+    bool Function()? guestDriveEnabled,
     Future<String?> Function(String token, int index)? externalEpisodeResolver,
   }) async {
     if (_server != null) return;
     _fileRoot = fileRoot;
     _driveTokens = driveTokens;
+    _guestDriveEnabled = guestDriveEnabled ?? () => false;
     _rules = rules;
     _purifyEnabled = purifyEnabled;
     _davAuth = davAuth ?? (_) => '';
     _btSource = btSource ?? () => null;
     _jvmProxyPort = jvmProxyPort ?? () => 0;
+    _catVodPort = catVodPort;
     final cacheRoot = cacheDir?.call().trim() ?? '';
     _streamCache = cacheRoot.isEmpty
         ? null
@@ -397,7 +531,7 @@ class LocalRelay {
           );
     // 启动后后台扫一遍缓存目录（设置页统计 / LRU 淘汰都靠它）。
     // 以前这一步压在首个分片请求上，历史缓存多时会把起播拖住。
-    if (cacheEnabled?.call() == true) _streamCache?.warmUp();
+    _streamCache?.warmUp();
     _externalEpisodeResolver = externalEpisodeResolver;
     _imgCacheDir = fileRoot.trim().isEmpty
         ? null
@@ -437,6 +571,15 @@ class LocalRelay {
   /// 边播缓存的磁盘目录（播放器「下载视频」复用它，空 = 未启用）。
   String get streamCacheDir => _streamCache?.dir ?? '';
 
+  /// 公共缓存实例：下载页、设置页、淘汰与保留必须共用同一份内存状态。
+  StreamDiskCache? get streamCache => _streamCache;
+
+  bool get caching => _streamCache?.enabled() ?? false;
+
+  Future<void> trimStreamCache({bool rescan = false}) async {
+    await _streamCache?.trim(rescan: rescan);
+  }
+
   /// 清空边播缓存目录。
   Future<void> clearStreamCache() async {
     await _streamCache?.clear();
@@ -451,7 +594,10 @@ class LocalRelay {
     _playTargets.clear();
     _playTargetTokens.clear();
     _playCookieJar.clear();
+    final cache = _streamCache;
     _streamCache = null;
+    await cache?.trim();
+    if (!_liveOnly) PlaybackStart.clear();
     _imgCacheDir = null;
     _imgCacheBytes = null;
     _imgCacheInflight.clear();
@@ -497,18 +643,28 @@ class LocalRelay {
     String url, {
     Map<String, String> headers = const {},
     String provider = '',
+    bool guest = false,
+    bool hls = false,
   }) {
     if (!running) return url;
     if (isRelayUrl(url)) return url;
     final query = <String, String>{};
-    if (Uri.encodeComponent(url).length > _playUrlInlineMax) {
+    if (_liveOnly || Uri.encodeComponent(url).length > _playUrlInlineMax) {
       query['p'] = _rememberPlayTarget(url);
     } else {
       query['url'] = url;
     }
+    // 嗅探确认的 HLS 有时没有后缀，响应也仅标 text/plain。
+    // 提示仅用于本地路由，不能修改带签名的源地址或传给分片。
+    if (hls) query['hls'] = '1';
     final headerToken = _rememberPlayHeaders(headers);
     if (headerToken.isNotEmpty) query['hk'] = headerToken;
-    if (provider.isNotEmpty) query['ck'] = provider;
+    // ★ 游客（免登录）直链不能带账号 Cookie：只打 `ng` 标记，绝不写 `ck`。
+    if (guest || _liveOnly) {
+      query['ng'] = '1';
+    } else if (provider.isNotEmpty) {
+      query['ck'] = provider;
+    }
     return Uri.parse('$baseUrl/play')
         .replace(queryParameters: query)
         .toString();
@@ -517,7 +673,7 @@ class LocalRelay {
   String _rememberPlayTarget(String url) {
     final existing = _playTargetTokens[url];
     if (existing != null && _playTargets.containsKey(existing)) return existing;
-    final token = 'p${_playTargetSeq++}';
+    final token = _liveOnly ? _newAccessToken() : 'p${_playTargetSeq++}';
     _playTargetTokens[url] = token;
     _playTargets[token] = url;
     if (_playTargetTokens.length > _playTargetMax) {
@@ -557,6 +713,18 @@ class LocalRelay {
   Future<void> _handle(HttpRequest request) async {
     final res = request.response;
     final path = request.uri.path;
+    if (_liveOnly) {
+      final params = request.uri.queryParameters;
+      if (path != '/play' ||
+          (request.method != 'GET' && request.method != 'HEAD') ||
+          !_playTargets.containsKey(params['p']) ||
+          params['ng'] != '1' ||
+          params.keys.any(
+            (key) => !const {'p', 'ng', 'hk', 'hls', 'nocache'}.contains(key),
+          )) {
+        return _text(res, 403, '无效的直播请求');
+      }
+    }
     // 浏览器跨站访问只对媒体路由开口子：`/file` 与 `/pkg` 能读应用数据目录
     // （网盘 Cookie 落盘文件在其中），`/proxy` 能借中继的凭据代取任意地址，
     // 这两类不能靠 `Access-Control-Allow-Origin: *` 暴露给任意网页。
@@ -615,7 +783,10 @@ class LocalRelay {
         AppLog.i('relay', '${request.method} $path');
       }
       if (path == '/play') {
-        return await _handlePlay(request, guardPrivate: browserRequest);
+        return await _handlePlay(
+          request,
+          guardPrivate: browserRequest || _liveOnly,
+        );
       }
       if (path == '/file' || path.startsWith('/file/')) {
         return await _handleFile(request);
@@ -646,6 +817,12 @@ class LocalRelay {
       }
       if (path.startsWith('/proxy/')) {
         return await _handleJvmProxyPath(request);
+      }
+      // 猫源 bundle 返回的封面 / 播放代理地址被改写成这条稳定路由（见
+      // `rewriteCatVodLoopbackUrls`）：按 id 找当前进程端口再转发，地址不绑定
+      // 随机端口，进程重启后依然有效。
+      if (path.startsWith('/nodecat/')) {
+        return await _handleCatVod(request);
       }
       // TVBus（Go 引擎）在 core.resp 非空时会来取这份配置；内容由
       // TvBusService 在启动引擎前设置。没有配置时返回空串（HTTP 200）。
@@ -681,13 +858,23 @@ class LocalRelay {
   Future<void> _handlePlay(
     HttpRequest request, {
     bool guardPrivate = false,
+    ({String target, Map<String, String> headers})? jvm,
   }) async {
     final res = request.response;
-    final query = request.uri.queryParameters;
-    var target = (query['url'] ?? query['u'] ?? '').trim();
+    final reportStatus = PlayResponseWatch.onRequest(request.uri);
+    // JVM 地址的查询串只属于上游，不能被当成中继的 ck / hk 等参数解析。
+    final query = jvm == null
+        ? request.uri.queryParameters
+        : const <String, String>{};
+    var target = jvm?.target ?? (query['url'] ?? query['u'] ?? '').trim();
     if (target.isEmpty) {
       final token = (query['p'] ?? '').trim();
       if (token.isNotEmpty) target = _playTargets[token] ?? '';
+      if (_liveOnly && target.isNotEmpty) {
+        // 直播清单会反复刷新，不能被后面不断新增的分片挤出地址表。
+        _playTargetTokens.remove(target);
+        _playTargetTokens[target] = token;
+      }
     }
     if (target.isEmpty) return _text(res, 400, '缺少 url');
     if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(target)) {
@@ -700,15 +887,25 @@ class LocalRelay {
     //
     //   原生播放器杀不掉（见 _deadPlayTargets 的说明），它会一直发新请求。
     //   这里直接回 410 —— 一条日志、零字节，不占 CDN 连接，也不污染探针。
-    if (isDeadPlayTarget(target)) {
+    final sessionUrl = jvm == null ? target : request.requestedUri.toString();
+    if (isDeadPlayTarget(sessionUrl)) {
       AppLog.i('relay', '/play 拒绝僵尸请求（该地址已换路）${redactUrl(target)}');
       return _text(res, 410, '该地址已切换到壳内取流');
     }
-    final provider = (query['ck'] ?? '').trim();
-    final headers = _headersFromQuery(query, provider);
+    // ★ 游客（免登录）直链：整条链路都不能碰账号 Cookie —— 不注入 provider
+    //   Cookie、不进播放期 Cookie 会话（否则 CDN 直接 403）。Range 夹取仍按
+    //   host 生效，不受影响。
+    final guest = query['ng'] == '1';
+    if (query.containsKey('warm')) {
+      if (!guardPrivate && await PlaybackStart.serve(request)) return;
+      return _text(res, 410, '预取会话已失效');
+    }
+    final provider = guest ? '' : (query['ck'] ?? '').trim();
+    final headers = jvm?.headers ?? _headersFromQuery(query, provider);
     // ★ 百度 dlink 的防盗链按 UA 判定：浏览器 UA 恒定 403 31326/user is not authorized
     //   （winbox 真机实证），必须用网盘客户端 UA。jar 有时只给浏览器 UA，这里强制纠正。
-    final targetHost = Uri.tryParse(target)?.host.toLowerCase() ?? '';
+    final targetUri = Uri.tryParse(target);
+    final targetHost = targetUri?.host.toLowerCase() ?? '';
     final baiduLink =
         provider == 'baidu' ||
         targetHost.contains('baidu.com') ||
@@ -772,26 +969,51 @@ class LocalRelay {
       }
     }
     final range = request.headers.value(HttpHeaders.rangeHeader);
-    // 边播边缓存：命中直接读盘，连上游都不碰 —— 拖回看过的位置不再回源。
-    final cacheKey = StreamDiskCache.keyOf(target);
-    if (range == null &&
+    final ifRange = request.headers.value(HttpHeaders.ifRangeHeader);
+    final proxyMp4 = RelayAccessPolicy.isLocalProxyMp4(targetUri);
+    final biliMp4 =
+        biliLink && (targetUri?.path.toLowerCase().endsWith('.mp4') ?? false);
+    final segmentedMp4 =
+        (proxyMp4 || biliMp4) &&
         request.method == 'GET' &&
-        !target.toLowerCase().contains('.m3u8')) {
-      final cached = await _streamCache?.lookup(cacheKey);
-      if (cached != null) {
-        res.statusCode = 200;
-        res.headers.set(HttpHeaders.contentTypeHeader, cached.contentType);
-        res.headers.contentLength = cached.length;
-        // 命中本地边播缓存：字节同样是从中继发出去的，一起计量。
-        await res.addStream(
-          cached.file.openRead().map((chunk) {
-            PlaySpeedMeter.instance.add(chunk.length);
-            return chunk;
-          }),
-        );
-        await res.close();
-        return;
-      }
+        query['hls'] != '1' &&
+        ifRange == null;
+    if (proxyMp4) {
+      // 源返回的旧探测区间不能覆盖本次 seek，也不能影响缓存身份。
+      headers.removeWhere(
+        (key, _) =>
+            key.toLowerCase() == HttpHeaders.rangeHeader ||
+            key.toLowerCase() == HttpHeaders.ifRangeHeader,
+      );
+      if (ifRange != null) headers[HttpHeaders.ifRangeHeader] = ifRange;
+      _setHeader(headers, HttpHeaders.acceptEncodingHeader, 'identity');
+    }
+    final cache = _streamCache;
+    final owner = cacheOwnerProvider?.call() ?? '';
+    final mayCache =
+        cache != null &&
+        cache.enabled() &&
+        !guardPrivate &&
+        request.method == 'GET' &&
+        ifRange == null &&
+        query['nocache'] != '1' &&
+        query['hls'] != '1' &&
+        !target.toLowerCase().contains('.m3u8');
+    // 同一地址可能随成员、鉴权头或游客身份返回不同内容。只持久化摘要。
+    final cacheKey = mayCache
+        ? StreamDiskCache.keyOf(
+            jsonEncode([owner, target, guest, provider, headers]),
+          )
+        : '';
+    if (mayCache &&
+        await _serveCachedVideo(
+          cache,
+          cacheKey,
+          range,
+          res,
+          requireFullRange: segmentedMp4,
+        )) {
+      return;
     }
 
     // ★ 网盘 CDN 的「跨度限速」：开放区间（`bytes=0-`）与超大跨度会让同一节点
@@ -818,10 +1040,13 @@ class LocalRelay {
     //   所以网盘线路上没有 Range 时，主动合成首段 `bytes=0-<span-1>`，
     //   让上游回 206 + Content-Range —— 有总长、能 seek、速度也回到正常档。
     final knownTotal = _playTotalSizes[target];
-    final clamped = _shouldClampRange(provider, target)
-        ? clampRange(range, totalLength: knownTotal) ??
-              'bytes=0-${(knownTotal != null && knownTotal > 0 && knownTotal < _firstUpstreamRangeBytes ? knownTotal : _firstUpstreamRangeBytes) - 1}'
-        : range;
+    final mp4Range = segmentedMp4 ? _mp4Range(range, knownTotal) : null;
+    var clamped =
+        mp4Range ??
+        (_shouldClampRange(provider, target)
+            ? clampRange(range, totalLength: knownTotal) ??
+                  'bytes=0-${(knownTotal != null && knownTotal > 0 && knownTotal < _firstUpstreamRangeBytes ? knownTotal : _firstUpstreamRangeBytes) - 1}'
+            : range);
     final changed = clamped != range;
     if (changed) {
       AppLog.i(
@@ -829,14 +1054,40 @@ class LocalRelay {
         '/play Range ${range ?? '(无)'} → $clamped ${redactUrl(target)}',
       );
     }
-    final opened = await _openPlayWithSession(
+    var opened = await _openPlayWithSession(
       target,
       headers: headers,
       method: request.method,
       range: clamped,
       provider: provider,
     );
+    if (proxyMp4 && request.method == 'GET' && query['hls'] != '1') {
+      // 部分源只接受原始区间，或文件尾超出其允许的最大位置。只回退一次，
+      // 立即取消错误响应，不能为了读取 moov 而从零排空几 GB 的视频。
+      if (clamped != range &&
+          (opened.response.statusCode == 416 ||
+              _wrongProxyRange(opened.response, clamped))) {
+        await opened.response.listen(null).cancel();
+        clamped = range;
+        opened = await _openPlayWithSession(
+          target,
+          headers: headers,
+          method: request.method,
+          range: clamped,
+          provider: provider,
+        );
+      }
+      // If-Range 验证失败时允许整片 200，但 206 仍必须对应本次区间。
+      if ((ifRange == null ||
+              opened.response.statusCode == HttpStatus.partialContent) &&
+          _wrongProxyRange(opened.response, clamped)) {
+        await opened.response.listen(null).cancel();
+        reportStatus?.call(HttpStatus.badGateway);
+        return _text(res, HttpStatus.badGateway, '本机取流代理返回的字节区间不匹配');
+      }
+    }
     final upstream = opened.response;
+    reportStatus?.call(upstream.statusCode);
     // ★ 把「播放器到底读了哪里」记进 PlaySeekProbe。
     //
     //   病态模式（实测 18:11:53 玩偶「嫁金钗」[6.0GB]E08.mkv，夸克直链）：
@@ -879,6 +1130,7 @@ class LocalRelay {
     }
     final contentType = _responseContentType(upstream);
     final looksM3u8 =
+        query['hls'] == '1' ||
         finalUrl.toLowerCase().contains('.m3u8') ||
         contentType.contains('mpegurl') ||
         contentType.contains('application/vnd.apple');
@@ -916,7 +1168,13 @@ class LocalRelay {
         }
       }
       final text = utf8.decode(bytes, allowMalformed: true);
-      final rewritten = _rewriteMpd(text, finalUrl, headers, provider);
+      final rewritten = _rewriteMpd(
+        text,
+        finalUrl,
+        headers,
+        provider,
+        guest ? target : null,
+      );
       res.statusCode = 200;
       res.headers.set('content-type', 'application/dash+xml');
       final payload = utf8.encode(rewritten);
@@ -947,7 +1205,13 @@ class LocalRelay {
         );
         if (result != null && result.removed > 0) text = result.text;
       }
-      final rewritten = _rewritePlaylist(text, finalUrl, headers, provider);
+      final rewritten = _rewritePlaylist(
+        text,
+        finalUrl,
+        headers,
+        provider,
+        guest ? target : null,
+      );
       res.statusCode = 200;
       res.headers.set('content-type', 'application/vnd.apple.mpegurl');
       final payload = utf8.encode(rewritten);
@@ -971,60 +1235,187 @@ class LocalRelay {
       return;
     }
     // 未命中缓存：一边转发给播放器，一边把分片写进本地。
-    // 只缓存「整段 GET 的媒体响应」；Range、gzip、错误页一律透传。
     final cacheable =
-        _streamCache != null &&
-        range == null &&
-        request.method == 'GET' &&
-        upstream.statusCode == 200 &&
+        mayCache &&
+        upstream.contentLength > 0 &&
+        !_responseHeader(
+          upstream,
+          HttpHeaders.cacheControlHeader,
+        ).toLowerCase().contains('no-store') &&
         _responseHeader(upstream, HttpHeaders.contentEncodingHeader).isEmpty &&
         _cacheableContentType(contentType);
-    final writer = cacheable
-        ? await _streamCache!.open(
+    final contentRange = _responseHeader(
+      upstream,
+      HttpHeaders.contentRangeHeader,
+    );
+    // 长 MP4 先取小块，允许内核立刻另开尾部请求读 moov。对下游仍是
+    // 原本请求的完整区间，不能把第一块的长度当成影片长度或提前 EOF。
+    int? joinedLength;
+    if (mp4Range != null &&
+        upstream.statusCode == 206 &&
+        _cacheableContentType(contentType) &&
+        _responseHeader(upstream, HttpHeaders.contentEncodingHeader).isEmpty) {
+      final m = _byteRange.firstMatch(contentRange);
+      final total = int.tryParse(m?[3] ?? '') ?? 0;
+      final first = int.tryParse(m?[1] ?? '') ?? -1;
+      final last = int.tryParse(m?[2] ?? '') ?? -1;
+      final requested = _parseByteRange(range ?? 'bytes=0-', total);
+      if (requested != null &&
+          requested.$1 == first &&
+          last >= first &&
+          last <= requested.$2 &&
+          upstream.contentLength == last - first + 1) {
+        res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+        if (range == null) {
+          res.statusCode = HttpStatus.ok;
+          res.headers.removeAll(HttpHeaders.contentRangeHeader);
+        } else {
+          res.headers.set(
+            HttpHeaders.contentRangeHeader,
+            'bytes $first-${requested.$2}/$total',
+          );
+        }
+        res.contentLength = requested.$2 - first + 1;
+        if (last < requested.$2) joinedLength = res.contentLength;
+      }
+    }
+    final full =
+        cacheable && upstream.statusCode == 200 && contentRange.isEmpty;
+    final wholeVideo = full && _wholeVideoContentType(contentType);
+    final writer =
+        full && upstream.contentLength <= StreamDiskCache.maxEntryBytes
+        ? await cache.open(
             cacheKey,
             contentType: contentType,
             length: upstream.contentLength,
+            persistable: wholeVideo,
+            wholeResource: wholeVideo,
+            notPersistableReason: wholeVideo ? '' : '分片或非完整视频响应',
+            owner: wholeVideo ? owner : '',
           )
         : null;
 
-    if (writer == null) {
-      // 没开边播缓存：同样要计量，否则「详情」里的实时速度永远是 0。
-      //
-      // 用「登记会话 + 手动 listen」而不是 `await res.addStream(...)`：
-      //   · addStream 的 Future 只有整段流结束（或抛错）时才完成，期间播放器
-      //     断开没人知道，中继会继续把整片 32MB 从上游拉完；
-      //   · 手动 listen 拿到 StreamSubscription，能被 releasePlaySessions()
-      //     取消 —— 播放器切集时立刻掐掉旧上游，不再和当前这一集抢带宽。
-      await _forwardPlayBody(res, upstream, target);
-      await res.close();
-      return;
+    StreamBlockWriter? blocks;
+    if (cacheable &&
+        (wholeVideo ||
+            contentType.toLowerCase().startsWith('video/') ||
+            contentType.toLowerCase().contains('octet-stream'))) {
+      // 按上游确认的真实区间落盘，不按播放器请求猜测偏移。整片 GET 也边读边分块。
+      if (full && upstream.contentLength > StreamDiskCache.maxEntryBytes) {
+        blocks = StreamBlockWriter(
+          cache,
+          cacheKey,
+          0,
+          upstream.contentLength,
+          contentType,
+          owner,
+        );
+      } else if (upstream.statusCode == 206 && clamped != null) {
+        final m = _byteRange.firstMatch(contentRange);
+        final start = int.tryParse(m?[1] ?? '') ?? -1;
+        final end = int.tryParse(m?[2] ?? '') ?? -1;
+        final total = int.tryParse(m?[3] ?? '') ?? 0;
+        final requested = _parseByteRange(clamped, total);
+        if (start >= 0 &&
+            end < total &&
+            end - start + 1 == upstream.contentLength &&
+            requested != null &&
+            start == requested.$1 &&
+            end <= requested.$2 &&
+            !clamped.contains(',')) {
+          blocks = StreamBlockWriter(
+            cache,
+            cacheKey,
+            start,
+            total,
+            contentType,
+            owner,
+          );
+        }
+      }
     }
-    try {
-      // 用 addStream 转发，而不是 res.add 的裸循环：
-      // addStream 会把播放器的读取背压一路传回上游，缓存开启时也不会
-      // 把整段分片先读进内存再排队（内存抖动会表现成播放卡顿）。
+    await _forwardPlayBody(
+      res,
+      upstream,
+      sessionUrl,
+      writer: writer,
+      blocks: blocks,
+      joinedLength: joinedLength,
+      resume: (written) => _resumePlayBody(
+        joinedLength: joinedLength,
+        original: upstream,
+        written: written,
+        target: target,
+        finalUrl: finalUrl,
+        headers: headers,
+        provider: provider,
+        guardPrivate: guardPrivate,
+      ),
+    );
+  }
+
+  Future<bool> _serveCachedVideo(
+    StreamDiskCache cache,
+    String key,
+    String? range,
+    HttpResponse res, {
+    required bool requireFullRange,
+  }) async {
+    var entry = await cache.lookup(key);
+    var offset = 0;
+    var total = entry?.length ?? 0;
+    if (entry == null && range != null) {
+      final match = RegExp(
+        r'^bytes=(\d+)-(\d*)$',
+        caseSensitive: false,
+      ).firstMatch(range);
+      if (match == null) return false;
+      final start = int.tryParse(match[1]!);
+      final end = int.tryParse(match[2]!);
+      if (start == null ||
+          (match[2]!.isNotEmpty && (end == null || end < start))) {
+        return false;
+      }
+      final block = await cache.lookupBlock(key, start, end);
+      if (block == null) return false;
+      if (requireFullRange &&
+          end == null &&
+          block.offset + block.entry.length < block.total) {
+        return false;
+      }
+      entry = block.entry;
+      offset = block.offset;
+      total = block.total;
+    }
+    if (entry == null || total <= 0) return false;
+    final hit = entry;
+    var first = 0;
+    var last = total - 1;
+    if (range != null) {
+      final parsed = _parseByteRange(range, total);
+      if (parsed == null || range.contains(',')) return false;
+      first = parsed.$1;
+      last = min(parsed.$2, offset + hit.length - 1);
+      res.statusCode = HttpStatus.partialContent;
+      res.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes $first-$last/$total',
+      );
+      PlaySeekProbe.instance.noteRange(start: first, total: total);
+    }
+    res.headers.set(HttpHeaders.contentTypeHeader, hit.contentType);
+    res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    res.headers.contentLength = last - first + 1;
+    await cache.readEntry(hit, () async {
       await res.addStream(
-        upstream.transform(
-          StreamTransformer<List<int>, List<int>>.fromHandlers(
-            handleData: (chunk, sink) {
-              writer.add(chunk);
-              // 实时网速就是这里转发的字节量（fvp 的 bitRate 是标称码率，
-              // Remux 源常常是 0）。
-              PlaySpeedMeter.instance.add(chunk.length);
-              sink.add(chunk);
-            },
-          ),
-        ),
+        hit.file.openRead(first - offset, last - offset + 1).map((chunk) {
+          PlaySpeedMeter.instance.add(chunk.length);
+          return chunk;
+        }),
       );
       await res.close();
-      await writer.commit();
-    } catch (_) {
-      // 播放器提前断开（拖动 / 切集）：半截文件不留在缓存里。
-      await writer.abort();
-      try {
-        await res.close();
-      } catch (_) {}
-    }
+    });
+    return true;
   }
 
   /// 记录一次上游 Range 结果到 [PlaySeekProbe]，供播放页判定「是否只顺读」。
@@ -1060,9 +1451,49 @@ class LocalRelay {
     PlaySeekProbe.instance.noteRange(start: start, total: total);
   }
 
-  /// 该线路是否是会出现「跨度限速」的网盘 CDN。
-  /// 只对夸克 / UC / 百度夹取：普通 HTTP 直链、WebDAV、B 站 CDN 没有这个
-  /// 问题，没必要把一次长请求拆成几十段。provider 缺失时按 host 兜底
+  bool _wrongProxyRange(HttpClientResponse response, String? requested) {
+    if (requested == null || requested.contains(',')) return false;
+    if (response.statusCode == HttpStatus.ok) {
+      // 只有从 0 开始的首段才允许退回整片顺序读取。
+      return !requested.toLowerCase().startsWith('bytes=0-');
+    }
+    if (response.statusCode != HttpStatus.partialContent) return false;
+    final match = _byteRange.firstMatch(
+      _responseHeader(response, HttpHeaders.contentRangeHeader),
+    );
+    final total = int.tryParse(match?[3] ?? '') ?? 0;
+    final first = int.tryParse(match?[1] ?? '') ?? -1;
+    final last = int.tryParse(match?[2] ?? '') ?? -1;
+    final expected = _parseByteRange(requested, total);
+    return expected == null ||
+        first != expected.$1 ||
+        last < first ||
+        last > expected.$2 ||
+        (response.contentLength >= 0 &&
+            response.contentLength != last - first + 1);
+  }
+
+  static const _mp4ReadBytes = 8 * 1024 * 1024;
+
+  static String? _mp4Range(String? range, int? total) {
+    final match = RegExp(
+      r'^bytes=(\d+)-(\d*)$',
+      caseSensitive: false,
+    ).firstMatch(range ?? 'bytes=0-');
+    if (match == null) return null;
+    final start = int.tryParse(match[1]!);
+    final end = int.tryParse(match[2]!);
+    if (start == null ||
+        (match[2]!.isNotEmpty && (end == null || end < start))) {
+      return null;
+    }
+    var last = start + (start == 0 ? 1024 * 1024 : _mp4ReadBytes) - 1;
+    if (total != null) last = min(last, total - 1);
+    if (end != null) last = min(last, end);
+    return last >= start ? 'bytes=$start-$last' : null;
+  }
+
+  /// 只对夸克 / UC / 百度使用网盘夹取逻辑。provider 缺失时按 host 兜底
   /// （壳的 `do=pan` 有时不带 `site` 参数）。
   static bool _shouldClampRange(String provider, String target) {
     final p = provider.toLowerCase().trim();
@@ -1152,6 +1583,19 @@ class LocalRelay {
         value.contains('octet-stream') ||
         value.contains('mp2t') ||
         value.contains('mp4');
+  }
+
+  /// 只有整段完整视频才可转离线：HLS 分片/清单、音频、图片都不算。
+  static bool _wholeVideoContentType(String type) {
+    final value = type.toLowerCase().split(';').first.trim();
+    return value == 'video/mp4' ||
+        value == 'video/x-matroska' ||
+        value == 'video/quicktime' ||
+        value == 'video/webm' ||
+        value == 'video/x-msvideo' ||
+        value == 'video/x-flv' ||
+        value == 'video/mpeg' ||
+        value == 'video/x-m4v';
   }
 
   Future<void> _handleFile(HttpRequest request) async {
@@ -1835,6 +2279,77 @@ class LocalRelay {
     await upstream.pipe(res);
   }
 
+  /// `/nodecat/<id>/<rest>`：转发到该猫源 Node 进程当前监听的端口。
+  ///
+  /// 猫源 bundle 会把 `http://127.0.0.1:<随机端口>/imageProxy?…` 这类自指地址
+  /// 写进响应；`rewriteCatVodLoopbackUrls` 把它们改写成这条路由，地址因此不再
+  /// 绑定随机端口，进程重启 / 端口漂移后依然有效。
+  Future<void> _handleCatVod(HttpRequest request) async {
+    if (request.method != 'GET' &&
+        request.method != 'HEAD' &&
+        request.method != 'POST') {
+      return _text(request.response, 405, '只支持 GET / HEAD / POST');
+    }
+    final rest = request.uri.path.substring('/nodecat/'.length);
+    final slash = rest.indexOf('/');
+    final id = slash < 0 ? rest : rest.substring(0, slash);
+    final tail = slash < 0 ? '/' : rest.substring(slash);
+    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id)) {
+      return _text(request.response, 404, 'not found');
+    }
+    final port = await (_catVodPort?.call(id) ?? Future<int>.value(0));
+    if (port <= 0) {
+      return _text(request.response, 502, '猫源服务未运行');
+    }
+    final client = _client;
+    if (client == null) {
+      return _text(request.response, 502, '中继未就绪');
+    }
+    final query = request.uri.hasQuery ? '?${request.uri.query}' : '';
+    try {
+      final upstream = await client.openUrl(
+        request.method,
+        Uri.parse('http://127.0.0.1:$port$tail$query'),
+      );
+      for (final name in const [
+        'range',
+        'if-range',
+        'if-none-match',
+        'accept',
+        // 配置中心页的登录 / 保存都是带 JSON 请求体的 POST，会话靠 Cookie 维持。
+        'content-type',
+        'cookie',
+        'authorization',
+        'origin',
+        'referer',
+        'user-agent',
+      ]) {
+        final value = request.headers.value(name);
+        if (value != null) upstream.headers.set(name, value);
+      }
+      if (request.method == 'POST') {
+        final length = request.contentLength;
+        if (length >= 0) upstream.contentLength = length;
+        await for (final chunk in request) {
+          upstream.add(chunk);
+        }
+      }
+      final response = await upstream.close();
+      request.response.statusCode = response.statusCode;
+      response.headers.forEach((name, values) {
+        final lower = name.toLowerCase();
+        if (lower == 'transfer-encoding' || lower == 'connection') return;
+        request.response.headers.set(name, values);
+      });
+      await response.pipe(request.response);
+    } catch (e, s) {
+      AppLog.w('relay', '猫源转发失败 id=$id port=$port', e, s);
+      try {
+        await _text(request.response, 502, '猫源服务不可用');
+      } catch (_) {}
+    }
+  }
+
   /// `/proxy/<jvmPort>?...`：旧宿主入口形态，转发到该 JVM 内的宿主代理。
   Future<void> _handleJvmProxyPath(HttpRequest request) async {
     final port = int.tryParse(request.uri.path.substring('/proxy/'.length));
@@ -1843,7 +2358,7 @@ class LocalRelay {
     final jvmPort = port == null || port == _port || port <= 0
         ? _jvmProxyPort()
         : (port >= 19970 && port <= 19999 ? port : 0);
-    if (jvmPort <= 0) {
+    if (jvmPort <= 0 || jvmPort == _port) {
       return _text(request.response, 502, '没有可用的取流 JVM 代理');
     }
     return _forwardJvmProxy(request, jvmPort);
@@ -1890,6 +2405,12 @@ class LocalRelay {
     ]) {
       final value = request.headers.value(name);
       if (value != null && value.isNotEmpty) headers[name] = value;
+    }
+    if (acceptErrorStatus &&
+        request.method == 'GET' &&
+        RelayAccessPolicy.isLocalProxyMp4(Uri.tryParse(target))) {
+      await _handlePlay(request, jvm: (target: target, headers: headers));
+      return true;
     }
     HttpClientResponse upstream;
     try {
@@ -2092,6 +2613,42 @@ class LocalRelay {
         );
       }
     }
+    // ★ 免登录兜底：账号链路没解出来、且用户在功能页开了「免登录直链」时，
+    //   再试一次游客取链（不带任何账号 Cookie）。放在 JVM 转发之后：壳内存里
+    //   的分享会话只有那只 JVM 能解，先让它试，避免多打一轮游客请求。
+    var guestLink = false;
+    if ((link == null || !link.ok || link.url.isEmpty) &&
+        _guestDriveEnabled() &&
+        (quarkLike || ucLike)) {
+      final flag = (q['flag'] ?? provider).trim();
+      if (quarkLike && !looksLikeUcCompound(text)) {
+        final guest = await resolveQuarkGuest(
+          text,
+          flag: flag,
+          episodeName: name,
+        );
+        if (guest.ok && guest.url.isNotEmpty) {
+          link = guest;
+          guestLink = true;
+          AppLog.i('relay', 'do=pan 夸克免登录直链命中');
+        }
+      }
+      if (!guestLink) {
+        final ucText = ucLike ? text : _ucTextFromPan(q, text);
+        if (ucText.isNotEmpty) {
+          final guest = await resolveUcGuest(
+            ucText,
+            flag: flag,
+            episodeName: name,
+          );
+          if (guest.ok && guest.url.isNotEmpty) {
+            link = guest;
+            guestLink = true;
+            AppLog.i('relay', 'do=pan UC 免登录直链命中');
+          }
+        }
+      }
+    }
     if (link == null || !link.ok || link.url.isEmpty) {
       return _text(res, 502, '网盘解链失败：${link?.reason ?? '未识别的网盘'}');
     }
@@ -2106,7 +2663,13 @@ class LocalRelay {
         headers[HttpHeaders.refererHeader] = 'https://pan.baidu.com/';
       }
     }
-    await _streamTarget(request, link.url, headers, provider: provider);
+    // 游客直链按 host 夹 Range 即可，绝不能再带 provider（会注入账号 Cookie）。
+    await _streamTarget(
+      request,
+      link.url,
+      headers,
+      provider: guestLink ? '' : provider,
+    );
   }
 
   /// 通用宿主代理 `do=proxy` / `do=url` / `do=img`：按 `url` 原样转发。
@@ -2445,6 +3008,7 @@ class LocalRelay {
     try {
       return await send(primaryClient);
     } on HandshakeException catch (e) {
+      if (_liveOnly) rethrow;
       // 视频 CDN 常见「证书链缺中间证书 / 自签」：浏览器播放器通常放行，
       // Dart 的严格校验会直接拒绝。仅对无副作用的 GET/HEAD 用兼容客户端重试一次。
       if (method != 'GET' && method != 'HEAD') rethrow;
@@ -2479,6 +3043,9 @@ class LocalRelay {
     final original = Uri.parse(url);
     var current = original;
     for (var hop = 0; hop <= 5; hop++) {
+      if (_liveOnly && RelayAccessPolicy.isPrivateHost(current.host)) {
+        throw const HttpException('直播代理不支持内网地址');
+      }
       final req = await targetClient.openUrl(method, current);
       final crossOrigin = !_isSameOrigin(original, current);
       req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
@@ -2666,6 +3233,27 @@ class LocalRelay {
   String _cookieNameOf(String pair) =>
       pair.substring(0, pair.indexOf('=')).trim();
 
+  /// 推送直链的凭据仅用于原站。清单跳转、子清单和分片都沿用这一限制。
+  String _manifestChild(
+    String url,
+    Map<String, String> headers,
+    String provider,
+    String? guestOrigin,
+  ) {
+    if (guestOrigin == null) {
+      return playUrl(url, headers: headers, provider: provider);
+    }
+    final sameOrigin = _isSameOrigin(Uri.parse(guestOrigin), Uri.parse(url));
+    return playUrl(
+      url,
+      guest: true,
+      headers: sameOrigin
+          ? headers
+          : (Map.of(headers)
+              ..removeWhere((name, _) => _isSensitiveHeaderOnRedirect(name))),
+    );
+  }
+
   /// DASH 清单的地址改写：只动**绝对 URL**，不动相对片段名。
   ///
   /// MPD 与 m3u8 的结构完全不同（XML 而非逐行文本），但需求一样：清单里的
@@ -2682,13 +3270,14 @@ class LocalRelay {
     String baseUrl,
     Map<String, String> headers,
     String provider,
+    String? guestOrigin,
   ) {
     String wrap(String raw) {
       final abs = _resolveRef(baseUrl, raw);
       if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(abs)) {
         return raw;
       }
-      return playUrl(abs, headers: headers, provider: provider);
+      return _manifestChild(abs, headers, provider, guestOrigin);
     }
 
     var out = text.replaceAllMapped(
@@ -2707,8 +3296,11 @@ class LocalRelay {
     String baseUrl,
     Map<String, String> headers,
     String provider,
+    String? guestOrigin,
   ) {
     final out = <String>[];
+    final live =
+        !text.contains('#EXT-X-ENDLIST') && !text.contains('#EXT-X-STREAM-INF');
     final uriAttr = RegExp(r'URI="([^"]*)"');
     for (final raw in text.replaceAll('\r\n', '\n').split('\n')) {
       final line = raw.trimRight();
@@ -2723,7 +3315,12 @@ class LocalRelay {
             if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(abs)) {
               return m.group(0)!;
             }
-            return 'URI="${playUrl(abs, headers: headers, provider: provider)}"';
+            final route = _manifestChild(abs, headers, provider, guestOrigin);
+            final skip =
+                live ||
+                line.startsWith('#EXT-X-KEY') ||
+                line.startsWith('#EXT-X-SESSION-KEY');
+            return 'URI="$route${skip && route != abs ? '&nocache=1' : ''}"';
           }),
         );
         continue;
@@ -2732,7 +3329,8 @@ class LocalRelay {
       if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(abs)) {
         out.add(line);
       } else {
-        out.add(playUrl(abs, headers: headers, provider: provider));
+        final route = _manifestChild(abs, headers, provider, guestOrigin);
+        out.add(live && route != abs ? '$route&nocache=1' : route);
       }
     }
     return out.join('\n');

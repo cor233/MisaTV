@@ -1,16 +1,33 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../models/live.dart';
 import '../../models/site_config.dart';
+import '../../services/jar_spider/spider_failure.dart';
 import '../../services/live/epg.dart';
 import '../open_player.dart';
 import '../widgets/live_catchup_sheet.dart';
 import '../widgets/mouse_drag_scroll.dart';
 import 'immersive_metrics.dart';
+import 'immersive_picker.dart';
+import 'immersive_tokens.dart';
 import 'immersive_widgets.dart';
+
+/// 频道卡描边：聚焦时左侧加一条强调色竖条，其余三边走焦点环。
+Border _tileBorder(Color accent, bool active) {
+  final ring = BorderSide(
+    color: active ? ImmersiveTokens.focusRing(accent) : ImmersiveTokens.stroke,
+    width: active ? ImmersiveTokens.ringWidth : 1,
+  );
+  return Border(
+    left: active ? BorderSide(color: accent, width: 4) : ring,
+    top: ring,
+    right: ring,
+    bottom: ring,
+  );
+}
 
 /// 沉浸观影直播页：分组频道墙，直接进现有直播播放器。
 class ImmersiveLivePage extends StatefulWidget {
@@ -80,7 +97,7 @@ class _ImmersiveLivePageState extends State<ImmersiveLivePage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = '$e';
+        _error = classifySpiderFailure(e).message;
       });
     }
   }
@@ -202,35 +219,35 @@ class _ImmersiveLivePageState extends State<ImmersiveLivePage> {
                 ),
               const Spacer(),
               if (lives.isNotEmpty)
-                PopupMenuButton<int>(
-                  tooltip: '切换直播源',
-                  initialValue: app.activeLiveIndex,
-                  onSelected: (index) => app.setActiveLive(lives[index]),
-                  itemBuilder: (_) => [
-                    for (var i = 0; i < lives.length; i++)
-                      PopupMenuItem(value: i, child: Text(lives[i].name)),
-                  ],
-                  child: Padding(
+                TextButton.icon(
+                  onPressed: () async {
+                    final index = await showImmersivePicker<int>(
+                      context,
+                      title: '切换直播源',
+                      options: [
+                        for (var i = 0; i < lives.length; i++)
+                          (label: lives[i].name, value: i),
+                      ],
+                      selected: app.activeLiveIndex,
+                    );
+                    if (index != null) app.setActiveLive(lives[index]);
+                  },
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
                       vertical: 6,
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          bean?.name ?? '无直播源',
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        Icon(
-                          Icons.expand_more_rounded,
-                          size: 18,
-                          color: Colors.white.withValues(alpha: 0.56),
-                        ),
-                      ],
+                  ),
+                  icon: Icon(
+                    Icons.live_tv_rounded,
+                    size: 18,
+                    color: Colors.white.withValues(alpha: 0.72),
+                  ),
+                  label: Text(
+                    bean?.name ?? '无直播源',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                 ),
@@ -419,16 +436,18 @@ class _LiveChannelTile extends StatelessWidget {
       onLongPress: onSchedule,
       builder: (context, active) => AnimatedContainer(
         duration: const Duration(milliseconds: 150),
-        height: wide ? null : 112,
+        height: wide ? null : 104,
         padding: const EdgeInsets.fromLTRB(16, 12, 8, 10),
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(14),
-          color: Colors.white.withValues(alpha: active ? 0.10 : 0.045),
-          border: Border.all(
-            color: active
-                ? theme.colorScheme.primary.withValues(alpha: 0.7)
-                : Colors.white.withValues(alpha: 0.06),
-          ),
+          borderRadius: BorderRadius.circular(ImmersiveTokens.radiusCard),
+          color: active
+              ? ImmersiveTokens.surface2
+              : Colors.white.withValues(alpha: 0.045),
+          // 焦点态左侧加一条强调色竖条：频道列表里一眼能看出光标在哪。
+          border: _tileBorder(theme.colorScheme.primary, active),
+          boxShadow: active
+              ? ImmersiveTokens.focusShadow(theme.colorScheme.primary)
+              : const [],
         ),
         child: Column(
           mainAxisSize: wide ? MainAxisSize.min : MainAxisSize.max,

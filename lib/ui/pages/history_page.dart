@@ -1,22 +1,33 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
+import '../../core/theme/app_theme.dart';
 import '../../core/utils/text_utils.dart';
 import '../../models/site_config.dart';
 import '../../models/user_data.dart';
 import '../../models/vod.dart';
-import '../../services/drive/drive_line_hint.dart';
+import '../../models/viewer_identity.dart' show AssociationState;
+import '../../services/matching/association_store.dart';
+import '../../services/player/history_resume.dart';
 import '../../state/app_state.dart';
 import '../open_player.dart';
+import '../raw_play.dart';
 import '../widgets/empty_state.dart';
-import '../widgets/glass.dart';
 import '../widgets/hover_marquee_text.dart';
+import '../widgets/library_entry.dart';
+import '../widgets/poster_image.dart';
 import '../widgets/secondary_long_press.dart';
 import 'player_page.dart';
 
-/// 观看历史：独立的底部导航页面（直播与收藏之间），支持关键词搜索与按源筛选。
+/// 观看历史：支持关键词搜索与按源筛选。
+///
+/// 作为「追片」页的一个分页使用时传 [embedded] = true：此时不再绘制自己的
+/// 大标题与副标题，标题层级交给外层（追片 → 历史 / 收藏）。
 class HistoryPage extends StatefulWidget {
-  const HistoryPage({super.key});
+  const HistoryPage({super.key, this.embedded = false});
+
+  /// 嵌入「追片」页时隐藏本页自己的标题区。
+  final bool embedded;
 
   @override
   State<HistoryPage> createState() => _HistoryPageState();
@@ -54,7 +65,7 @@ class _HistoryPageState extends State<HistoryPage> {
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     final theme = Theme.of(context);
-    final all = app.history;
+    final all = app.history.where(app.familyAllowsHistory).toList();
     final sourceNames = <String, String>{};
     final sourceCounts = <String, int>{};
     for (final item in all) {
@@ -74,205 +85,236 @@ class _HistoryPageState extends State<HistoryPage> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final narrow = constraints.maxWidth < 720;
+        final gutter = AppTheme.pageGutter(constraints.maxWidth);
         final maxWidth = constraints.maxWidth;
-        return Center(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxWidth),
-            child: CustomScrollView(
-              slivers: [
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      narrow ? 18 : 28,
-                      8,
-                      narrow ? 18 : 28,
-                      12,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '观看历史',
-                                style: theme.textTheme.headlineSmall?.copyWith(
-                                  fontSize: 26,
-                                ),
+        final compact =
+            maxWidth < 680 || MediaQuery.textScalerOf(context).scale(14) > 18;
+        final colors = theme.colorScheme;
+        Widget tile(BuildContext context, int index, {bool list = false}) {
+          final item = filtered[index];
+          return _HistoryTile(
+            key: ValueKey((app.activeMemberKey, item.key)),
+            list: list,
+            item: item,
+            onTap: () => _resume(context, item),
+            onSecondaryLongPress: () => app.requestSearch(item.name),
+            onDelete: () => app.removeHistory(item.key),
+          );
+        }
+
+        return CustomScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            if (!widget.embedded)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(gutter, 16, gutter, 8),
+                  child: Text('观看历史', style: theme.textTheme.headlineSmall),
+                ),
+              ),
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  gutter,
+                  4,
+                  gutter,
+                  compact ? 16 : 24,
+                ),
+                child: Row(
+                  children: [
+                    if (all.isNotEmpty) ...[
+                      Flexible(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 360),
+                          child: TextField(
+                            controller: _searchController,
+                            onChanged: (v) => setState(() => _query = v),
+                            decoration: InputDecoration(
+                              hintText: compact ? '搜索记录' : '搜索剧名、集名、备注或来源',
+                              prefixIcon: const Icon(
+                                Icons.search_rounded,
+                                size: 20,
                               ),
-                              const SizedBox(height: 3),
-                              Text(
-                                all.isEmpty
-                                    ? '播放记录只保存在本机'
-                                    : filtering
-                                    ? '${filtered.length} / ${all.length} 条记录'
-                                    : '共 ${all.length} 条记录 · 进度保存在本机',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurface.withValues(
-                                    alpha: 0.5,
-                                  ),
-                                ),
+                              suffixIcon: _query.isEmpty
+                                  ? null
+                                  : IconButton(
+                                      tooltip: '清除',
+                                      onPressed: () {
+                                        _searchController.clear();
+                                        setState(() => _query = '');
+                                      },
+                                      icon: const Icon(
+                                        Icons.close_rounded,
+                                        size: 18,
+                                      ),
+                                    ),
+                              isDense: true,
+                              filled: true,
+                              fillColor: colors.surfaceContainerHighest
+                                  .withValues(alpha: 0.38),
+                              enabledBorder: OutlineInputBorder(
+                                borderSide: BorderSide.none,
+                                borderRadius: BorderRadius.circular(8),
                               ),
-                            ],
+                            ),
                           ),
                         ),
-                        if (all.isNotEmpty)
-                          TextButton.icon(
-                            onPressed: () async {
-                              final ok = await _confirm(
-                                context,
-                                '清空全部历史？',
-                                '此操作不可恢复',
-                              );
-                              if (ok == true) await app.clearHistory();
-                            },
-                            icon: const Icon(Icons.delete_sweep_outlined),
-                            label: const Text('清空'),
+                      ),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        tooltip: activeSource == null ? '全部来源' : '按来源筛选',
+                        isSelected: activeSource != null,
+                        onPressed: () => _pickSource(
+                          activeSource,
+                          sourceNames,
+                          sourceCounts,
+                          all.length,
+                        ),
+                        icon: const Icon(Icons.tune_rounded, size: 20),
+                        selectedIcon: Icon(
+                          Icons.tune_rounded,
+                          size: 20,
+                          color: colors.primary,
+                        ),
+                      ),
+                    ] else
+                      const Spacer(),
+                    if (!compact && all.isNotEmpty) ...[
+                      const Spacer(),
+                      if (!filtering)
+                        Text(
+                          '进度保存在本机',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
                           ),
-                      ],
+                        ),
+                      const SizedBox(width: 12),
+                    ],
+                    IconButton(
+                      key: const Key('history-associations-button'),
+                      tooltip: '来源关联',
+                      onPressed: () => showDialog<void>(
+                        context: context,
+                        builder: (_) => _AssociationManagerDialog(app: app),
+                      ),
+                      icon: const Icon(Icons.hub_outlined, size: 20),
                     ),
+                    if (all.isNotEmpty)
+                      IconButton(
+                        tooltip: '清空历史',
+                        onPressed: () async {
+                          final ok = await _confirm(
+                            context,
+                            '清空全部历史？',
+                            '此操作不可恢复',
+                          );
+                          if (ok == true && mounted) await app.clearHistory();
+                        },
+                        icon: const Icon(Icons.delete_sweep_outlined, size: 21),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            if (filtering && all.isNotEmpty)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(gutter, 0, gutter, 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          [
+                            if (activeSource != null)
+                              sourceNames[activeSource]!,
+                            '${filtered.length} / ${all.length} 条记录',
+                          ].join(' · '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          _searchController.clear();
+                          setState(() {
+                            _query = '';
+                            _sourceKey = null;
+                          });
+                        },
+                        child: const Text('重置筛选'),
+                      ),
+                    ],
                   ),
                 ),
-                if (all.isNotEmpty)
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: EdgeInsets.fromLTRB(
-                        narrow ? 18 : 28,
-                        0,
-                        narrow ? 18 : 28,
-                        14,
+              ),
+            if (all.isEmpty)
+              const SliverFillRemaining(
+                hasScrollBody: false,
+                child: EmptyState(
+                  icon: Icons.history_rounded,
+                  title: '还没有观看记录',
+                  message: '开始播放后，进度会自动保存在本机',
+                ),
+              )
+            else if (filtered.isEmpty)
+              const SliverFillRemaining(
+                hasScrollBody: false,
+                child: EmptyState(
+                  icon: Icons.search_off_rounded,
+                  title: '没有匹配的记录',
+                  message: '换个关键词，或切换上方来源试试',
+                ),
+              )
+            else
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(gutter, 0, gutter, 12),
+                sliver: useCompactLibrary
+                    ? LibraryEntryGrid(
+                        itemCount: filtered.length,
+                        itemBuilder: tile,
+                      )
+                    : SliverLayoutBuilder(
+                        builder: (context, layout) {
+                          final count = ((layout.crossAxisExtent + 20) / 292)
+                              .floor()
+                              .clamp(1, 6);
+                          final scaler = MediaQuery.textScalerOf(context);
+                          final list = count == 1 || scaler.scale(14) > 20;
+                          if (list) {
+                            return SliverList.separated(
+                              itemCount: filtered.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 18),
+                              itemBuilder: (context, index) =>
+                                  tile(context, index, list: true),
+                            );
+                          }
+                          return SliverGrid.builder(
+                            itemCount: filtered.length,
+                            itemBuilder: tile,
+                            gridDelegate:
+                                SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: count,
+                                  mainAxisExtent:
+                                      (layout.crossAxisExtent -
+                                              (count - 1) * 20) /
+                                          count *
+                                          9 /
+                                          16 +
+                                      24 +
+                                      (scaler.scale(16) +
+                                              scaler.scale(13) * 2) *
+                                          1.5,
+                                  crossAxisSpacing: 20,
+                                  mainAxisSpacing: 20,
+                                ),
+                          );
+                        },
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: _searchController,
-                                  onChanged: (v) => setState(() => _query = v),
-                                  decoration: InputDecoration(
-                                    hintText: '搜索剧名 / 集名 / 备注 / 来源',
-                                    prefixIcon: const Icon(
-                                      Icons.search_rounded,
-                                      size: 20,
-                                    ),
-                                    suffixIcon: _query.isEmpty
-                                        ? null
-                                        : IconButton(
-                                            tooltip: '清除',
-                                            onPressed: () {
-                                              _searchController.clear();
-                                              setState(() => _query = '');
-                                            },
-                                            icon: const Icon(
-                                              Icons.close_rounded,
-                                              size: 18,
-                                            ),
-                                          ),
-                                    isDense: true,
-                                    filled: true,
-                                    fillColor: theme
-                                        .colorScheme
-                                        .surfaceContainerHighest
-                                        .withValues(alpha: 0.4),
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 12,
-                                    ),
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(14),
-                                      borderSide: BorderSide.none,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              OutlinedButton.icon(
-                                onPressed: () => _pickSource(
-                                  activeSource,
-                                  sourceNames,
-                                  sourceCounts,
-                                  all.length,
-                                ),
-                                icon: const Icon(
-                                  Icons.filter_alt_outlined,
-                                  size: 18,
-                                ),
-                                label: ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    maxWidth: 120,
-                                  ),
-                                  child: Text(
-                                    activeSource == null
-                                        ? '全部来源'
-                                        : (sourceNames[activeSource] ?? '来源'),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                style: OutlinedButton.styleFrom(
-                                  minimumSize: const Size(0, 48),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                  ),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(14),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                if (all.isEmpty)
-                  const SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: EmptyState(
-                      icon: Icons.history_rounded,
-                      title: '还没有观看记录',
-                      message: '开始播放后，进度会自动保存在本机',
-                    ),
-                  )
-                else if (filtered.isEmpty)
-                  const SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: EmptyState(
-                      icon: Icons.search_off_rounded,
-                      title: '没有匹配的记录',
-                      message: '换个关键词，或切换上方来源试试',
-                    ),
-                  )
-                else
-                  SliverPadding(
-                    padding: EdgeInsets.fromLTRB(
-                      narrow ? 18 : 28,
-                      0,
-                      narrow ? 18 : 28,
-                      12,
-                    ),
-                    sliver: SliverList.separated(
-                      itemCount: filtered.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 10),
-                      itemBuilder: (context, index) {
-                        final item = filtered[index];
-                        return _HistoryTile(
-                          item: item,
-                          onTap: () => _resume(context, item),
-                          onSecondaryLongPress: () =>
-                              app.requestSearch(item.name),
-                          onDelete: () => app.removeHistory(item.key),
-                        );
-                      },
-                    ),
-                  ),
-                const SliverToBoxAdapter(child: SizedBox(height: 30)),
-              ],
-            ),
-          ),
+              ),
+            const SliverToBoxAdapter(child: SizedBox(height: 30)),
+          ],
         );
       },
     );
@@ -348,37 +390,6 @@ class _HistoryPageState extends State<HistoryPage> {
     setState(() => _sourceKey = picked.isEmpty ? null : picked);
   }
 
-  /// 历史记录里只存了当前集，拿完整选集后按原始地址/集名/index 定位回同一集。
-  int _findEpisodeIndex(
-    List<Episode> episodes,
-    HistoryItem item,
-    String resolved, {
-    required bool sameLine,
-  }) {
-    int? byUrl(String target) {
-      if (target.isEmpty) return null;
-      for (var i = 0; i < episodes.length; i++) {
-        if (episodes[i].url == target ||
-            splitUrlHeadersClean(episodes[i].url) == target) {
-          return i;
-        }
-      }
-      return null;
-    }
-
-    final matched = byUrl(item.rawUrl.trim()) ?? byUrl(resolved);
-    if (matched != null) return matched;
-    if (item.episodeName.isNotEmpty) {
-      for (var i = 0; i < episodes.length; i++) {
-        if (episodes[i].name == item.episodeName) return i;
-      }
-    }
-    if (sameLine && item.episodeIndex > 0) {
-      return item.episodeIndex.clamp(0, episodes.length - 1);
-    }
-    return 0;
-  }
-
   Future<void> _resume(BuildContext context, HistoryItem item) async {
     if (_resuming) return;
     _resuming = true;
@@ -390,6 +401,13 @@ class _HistoryPageState extends State<HistoryPage> {
   }
 
   Future<void> _resumeInner(BuildContext context, HistoryItem item) async {
+    if (item.sourceKey.startsWith('media:')) {
+      return openMediaServerHistory(
+        context,
+        sourceKey: item.sourceKey,
+        itemId: item.vodId,
+      );
+    }
     final app = AppScope.of(context);
     final site = _siteOf(app, item.sourceKey);
     if (site == null) {
@@ -398,6 +416,7 @@ class _HistoryPageState extends State<HistoryPage> {
     }
     VodDetail synthetic(String episodeUrl) => VodDetail(
       id: item.vodId,
+      detailRequestId: item.detailRequestId,
       name: item.name,
       pic: item.pic,
       remarks: item.remarks,
@@ -420,94 +439,14 @@ class _HistoryPageState extends State<HistoryPage> {
     final staleLocal =
         (raw.contains('127.0.0.1') || raw.contains('localhost')) &&
         RegExp(r'/chunk|/proxy|/play').hasMatch(raw);
-    final isDriveLine = driveHintFromFlag(item.flag) != null;
 
-    // ★ 详情就是完整选集列表。续播时先拉一次详情，网盘线路也不例外，
-    //   否则历史里只带当前这一集，播放器选集栏只有一集、上下集按钮也切不动。
-    //   详情拉取失败时再回落到后面的单集重取链逻辑。
-    VodDetail? full;
-    try {
-      full = await app.sourceService.detail(site, item.vodId);
-    } catch (_) {
-      full = null;
-    }
-    if (!context.mounted) return;
-    if (full != null && full.flags.isNotEmpty) {
-      final flag = full.flags.contains(item.flag)
-          ? item.flag
-          : full.flags.first;
-      final episodes = full.episodeList(flag);
-      if (episodes.isNotEmpty) {
-        final sameLine = flag == item.flag;
-        final index = _findEpisodeIndex(
-          episodes,
-          item,
-          raw,
-          sameLine: sameLine,
-        );
-        // 网盘线路的已解析地址是带 Cookie/临时取流的地址，不能直接复用，
-        // 统一交给播放器用原始集数地址重新取链。
-        final canUseDirect =
-            !isDriveLine && sameLine && !staleLocal && raw.startsWith('http');
-        await openVodPlayer(
-          context,
-          app,
-          PlayerSession(
-            detail: full,
-            site: site,
-            flag: flag,
-            episodeIndex: index,
-            episodes: episodes,
-            initialPlay: canUseDirect
-                ? PlayResult(
-                    url: raw,
-                    flag: flag,
-                    // 直链往往依赖 Referer / UA：历史里存过就原样带上，
-                    // 旧记录没存时退回 URL 里内嵌的 `|` 头。
-                    headers: item.headers.isNotEmpty
-                        ? item.headers
-                        : splitUrlHeaders(item.url),
-                  )
-                : null,
-            startPositionMs: item.positionMs,
-          ),
-        );
-        return;
-      }
-    }
+    // 快速续播：不再先 `await` 一次详情（JAR / 加固壳详情可能几十秒）。
+    // 先把当前集交给播放器立即起播，完整选集由播放器后台补全。
+    Future<VodDetail?> loadFull() =>
+        app.sourceService.detail(site, item.detailLookupId, name: item.name);
 
-    if (storedRaw.isEmpty && !staleLocal) {
-      // 旧记录：直接播已解析地址（保持原行为）。
-      if (!raw.startsWith('http')) {
-        _toast(context, '这条记录没有可用的播放地址');
-        return;
-      }
-      final detail = synthetic(item.url);
-      final play = PlayResult(
-        url: raw,
-        flag: item.flag,
-        headers: item.headers.isNotEmpty
-            ? item.headers
-            : splitUrlHeaders(item.url),
-      );
-      await openVodPlayer(
-        context,
-        app,
-        PlayerSession(
-          detail: detail,
-          site: site,
-          flag: item.flag,
-          episodeIndex: 0,
-          episodes: detail.episodeList(item.flag),
-          initialPlay: play,
-          startPositionMs: item.positionMs,
-        ),
-      );
-      return;
-    }
-
+    // 1) 新版记录带原始集数地址：交给播放器重新取链（网盘临时地址不复用）。
     if (storedRaw.isNotEmpty) {
-      // 新记录：拿原始集数地址交给播放器重新取链（网盘源的临时地址不会再被复用）。
       final detail = synthetic(storedRaw);
       await openVodPlayer(
         context,
@@ -519,6 +458,37 @@ class _HistoryPageState extends State<HistoryPage> {
           episodeIndex: 0,
           episodes: detail.episodeList(item.flag),
           startPositionMs: item.positionMs,
+          loadFullDetail: loadFull,
+          historyEpisodeIndex: item.episodeIndex,
+        ),
+      );
+      return;
+    }
+
+    // 2) 已解析直链未失效：带着直链立即起播，不用等详情。
+    if (!staleLocal && raw.startsWith('http')) {
+      final detail = synthetic(raw);
+      await openVodPlayer(
+        context,
+        app,
+        PlayerSession(
+          detail: detail,
+          site: site,
+          flag: item.flag,
+          episodeIndex: 0,
+          episodes: detail.episodeList(item.flag),
+          initialPlay: PlayResult(
+            url: raw,
+            flag: item.flag,
+            // 直链往往依赖 Referer / UA：历史里存过就原样带上，
+            // 旧记录没存时退回 URL 里内嵌的 `|` 头。
+            headers: item.headers.isNotEmpty
+                ? item.headers
+                : splitUrlHeaders(item.url),
+          ),
+          startPositionMs: item.positionMs,
+          loadFullDetail: loadFull,
+          historyEpisodeIndex: item.episodeIndex,
         ),
       );
       return;
@@ -528,7 +498,7 @@ class _HistoryPageState extends State<HistoryPage> {
     _toast(context, '取流地址已失效，正在重新获取播放地址…');
     VodDetail? fresh;
     try {
-      fresh = await app.sourceService.detail(site, item.vodId);
+      fresh = await loadFull();
     } catch (_) {
       fresh = null;
     }
@@ -538,23 +508,29 @@ class _HistoryPageState extends State<HistoryPage> {
       _toast(context, '重新获取失败，请回到详情页重新播放');
       return;
     }
-    final flag = freshDetail.flags.contains(item.flag)
-        ? item.flag
-        : freshDetail.flags.first;
-    final episodes = freshDetail.episodeList(flag);
-    if (episodes.isEmpty) {
-      _toast(context, '该剧集暂时没有可播线路');
+    final decision = resolveHistoryResume(
+      freshDetail: freshDetail,
+      oldFlag: item.flag,
+      episodeName: item.episodeName,
+      rawUrl: storedRaw,
+      historyIndex: item.episodeIndex,
+      profileId: app.activeProfileId,
+      siteKey: site.key,
+    );
+    if (!decision.playable) {
+      // 明确错季、缺集、歧义或旧线路失效：不自动开播，也不按旧下标猜。
+      _toast(context, decision.message);
       return;
     }
-    final index = item.episodeIndex.clamp(0, episodes.length - 1);
+    final episodes = freshDetail.episodeList(decision.flag);
     await openVodPlayer(
       context,
       app,
       PlayerSession(
-        detail: freshDetail,
+        detail: freshDetail.copyWith(id: item.vodId),
         site: site,
-        flag: flag,
-        episodeIndex: index,
+        flag: decision.flag,
+        episodeIndex: decision.index,
         episodes: episodes,
         startPositionMs: item.positionMs,
       ),
@@ -595,13 +571,187 @@ class _HistoryPageState extends State<HistoryPage> {
   }
 }
 
+/// 跨源历史聚合与关联决定管理：查看原始来源、拒绝、拆分、撤销。
+class _AssociationManagerDialog extends StatefulWidget {
+  const _AssociationManagerDialog({required this.app});
+  final AppState app;
+
+  @override
+  State<_AssociationManagerDialog> createState() =>
+      _AssociationManagerDialogState();
+}
+
+class _AssociationManagerDialogState extends State<_AssociationManagerDialog> {
+  String? _expandedId;
+
+  String get _subscriptionKey => widget.app.activeProfileId ?? '';
+
+  String _normName(String name) =>
+      name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), '');
+
+  Future<void> _update(Future<AssociationStoreData> future) async {
+    await future;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final store = AssociationStore(widget.app.store);
+    final data = store.loadSync();
+    final decisions = data.decisions
+        .where(
+          (d) =>
+              d.memberKey == widget.app.activeMemberKey &&
+              d.subscriptionKey == _subscriptionKey,
+        )
+        .toList();
+    // 跨源历史聚合：按作品名归一聚合不同来源的观看记录。
+    final groups = <String, List<HistoryItem>>{};
+    for (final item in widget.app.history.where(
+      widget.app.familyAllowsHistory,
+    )) {
+      groups.putIfAbsent(_normName(item.name), () => []).add(item);
+    }
+    final multiSource = groups.entries
+        .where((e) => e.value.map((h) => h.sourceKey).toSet().length > 1)
+        .toList();
+    return AlertDialog(
+      title: const Text('来源关联与跨源历史'),
+      content: SizedBox(
+        width: 520,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('跨源历史聚合', style: theme.textTheme.titleSmall),
+              if (multiSource.isEmpty)
+                const Text('当前历史没有同名跨源条目。')
+              else
+                for (final g in multiSource)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      '${g.value.first.name}：${g.value.length} 条 · '
+                      '${g.value.map((h) => h.sourceName.isEmpty ? h.sourceKey : h.sourceName).toSet().join(' / ')}',
+                    ),
+                  ),
+              const Divider(),
+              Text('关联决定（按成员与订阅隔离）', style: theme.textTheme.titleSmall),
+              if (decisions.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text('暂无关联决定；可在播放器跨源确认弹窗中拒绝关联。'),
+                ),
+              for (final d in decisions) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${d.sourceTitle} · ${d.siteKey}/${d.flag} · ${d.episodeName} · '
+                        '${switch (d.state) {
+                          AssociationState.rejected => '已拒绝',
+                          AssociationState.split => '已拆分',
+                          AssociationState.confirmed => '已确认',
+                          AssociationState.candidate => '候选',
+                        }}',
+                      ),
+                    ),
+                    TextButton(
+                      key: ValueKey('assoc-source-${d.id}'),
+                      onPressed: () => setState(
+                        () => _expandedId = _expandedId == d.id ? null : d.id,
+                      ),
+                      child: const Text('原始来源'),
+                    ),
+                  ],
+                ),
+                if (_expandedId == d.id)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6, left: 8),
+                    child: Text(
+                      '原始来源：${d.sourceSiteKey.isEmpty ? d.siteKey : d.sourceSiteKey}'
+                      ' · ${d.sourceFlag.isEmpty ? (d.flag.isEmpty ? '默认线路' : d.flag) : d.sourceFlag}'
+                      ' · ${d.sourceEpisodeName.isEmpty ? d.episodeName : d.sourceEpisodeName}'
+                      ' → 候选：${d.siteKey} · ${d.flag.isEmpty ? '默认线路' : d.flag} · ${d.episodeName}'
+                      '${d.originalTargetKey == null ? '' : ' · 原始目标 ${d.originalTargetKey}'}',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    if (d.state != AssociationState.rejected)
+                      OutlinedButton(
+                        key: ValueKey('assoc-reject-${d.id}'),
+                        onPressed: () => _update(
+                          store.humanDecision(
+                            AssociationDecision(
+                              id: d.id,
+                              memberKey: d.memberKey,
+                              subscriptionKey: d.subscriptionKey,
+                              canonicalKey: d.canonicalKey,
+                              pairKey: d.pairKey,
+                              siteKey: d.siteKey,
+                              flag: d.flag,
+                              episodeName: d.episodeName,
+                              sourceTitle: d.sourceTitle,
+                              sourceSiteKey: d.sourceSiteKey,
+                              sourceFlag: d.sourceFlag,
+                              sourceEpisodeName: d.sourceEpisodeName,
+                              state: AssociationState.rejected,
+                              decidedBy: d.decidedBy,
+                              updatedAtMs: d.updatedAtMs,
+                            ),
+                          ),
+                        ),
+                        child: const Text('拒绝'),
+                      ),
+                    if (d.state != AssociationState.split)
+                      OutlinedButton(
+                        key: ValueKey('assoc-split-${d.id}'),
+                        onPressed: () => _update(
+                          store.humanDecision(
+                            d.copyWith(state: AssociationState.split),
+                          ),
+                        ),
+                        child: const Text('拆分'),
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('assoc-undo'),
+          onPressed: data.undoStack.isEmpty
+              ? null
+              : () => _update(store.undo()),
+          child: const Text('撤销'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+      ],
+    );
+  }
+}
+
 class _HistoryTile extends StatelessWidget {
   const _HistoryTile({
+    super.key,
+    required this.list,
     required this.item,
     required this.onTap,
     required this.onSecondaryLongPress,
     required this.onDelete,
   });
+  final bool list;
   final HistoryItem item;
   final VoidCallback onTap;
   final VoidCallback onSecondaryLongPress;
@@ -610,92 +760,139 @@ class _HistoryTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return SecondaryLongPressDetector(
-      onLongPress: onSecondaryLongPress,
-      child: GlassPanel(
-        padding: const EdgeInsets.all(10),
-        borderRadius: 18,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: onTap,
-          child: Row(
+    final colors = theme.colorScheme;
+    final episode = item.episodeName.isEmpty ? item.remarks : item.episodeName;
+    final subtitle = [
+      episode,
+      item.sourceName,
+    ].where((s) => s.isNotEmpty).join(' · ');
+    final status = item.progress > 0.01
+        ? '已看 ${(item.progress * 100).round()}% · ${_timeAgo(item.updatedAt)}'
+        : _timeAgo(item.updatedAt);
+    final remove = IconButton(
+      tooltip: '移除此记录',
+      onPressed: onDelete,
+      icon: const Icon(Icons.close_rounded, size: 18),
+    );
+    final poster = PosterImage(
+      name: item.name,
+      year: '',
+      sources: [(item.pic, const {})],
+      cacheWidth: useCompactLibrary
+          ? 200
+          : list
+          ? 320
+          : 640,
+      placeholder: ColoredBox(
+        color: colors.surfaceContainerHighest,
+        child: const Center(child: Icon(Icons.movie_outlined)),
+      ),
+    );
+    if (useCompactLibrary) {
+      return LibraryEntryCard(
+        title: item.name,
+        poster: poster,
+        subtitle: subtitle,
+        status: status,
+        progress: item.progress,
+        action: remove,
+        onTap: onTap,
+        onSecondaryLongPress: onSecondaryLongPress,
+      );
+    }
+    final cover = AspectRatio(
+      aspectRatio: 16 / 9,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            poster,
+            Align(
+              alignment: Alignment.bottomLeft,
+              child: Padding(
+                padding: EdgeInsets.all(list ? 8 : 14),
+                child: DecoratedBox(
+                  decoration: const BoxDecoration(
+                    color: Colors.black54,
+                    shape: BoxShape.circle,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(
+                      Icons.play_arrow_rounded,
+                      size: list ? 16 : 22,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (item.progress > 0)
+              Align(
+                alignment: Alignment.bottomCenter,
+                child: LinearProgressIndicator(
+                  value: item.progress,
+                  minHeight: 4,
+                  backgroundColor: Colors.black54,
+                  color: colors.primary,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+    final meta = theme.textTheme.bodySmall?.copyWith(
+      color: colors.onSurfaceVariant,
+    );
+    final caption = Row(
+      children: [
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: SizedBox(
-                  width: 68,
-                  height: 96,
-                  child: item.pic.isEmpty
-                      ? Container(
-                          color: theme.colorScheme.primary.withValues(
-                            alpha: 0.14,
-                          ),
-                        )
-                      : Image.network(
-                          item.pic,
-                          fit: BoxFit.cover,
-                          cacheWidth: 200,
-                          errorBuilder: (_, _, _) => Container(
-                            color: theme.colorScheme.primary.withValues(
-                              alpha: 0.14,
-                            ),
-                          ),
-                        ),
+              HoverMarqueeText(item.name, style: theme.textTheme.titleMedium),
+              const SizedBox(height: 4),
+              if (episode.isNotEmpty || item.sourceName.isNotEmpty)
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: meta,
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    HoverMarqueeText(
-                      item.name,
-                      style: theme.textTheme.titleSmall,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${item.episodeName.isEmpty ? item.remarks : item.episodeName} · ${item.sourceName}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurface.withValues(
-                          alpha: 0.70,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(999),
-                      child: LinearProgressIndicator(
-                        value: item.progress,
-                        minHeight: 4,
-                        backgroundColor:
-                            theme.colorScheme.surfaceContainerHighest,
-                        color: theme.colorScheme.primary,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      item.progress > 0.01
-                          ? '已看 ${(item.progress * 100).round()}% · ${_timeAgo(item.updatedAt)}'
-                          : _timeAgo(item.updatedAt),
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurface.withValues(
-                          alpha: 0.60,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: '移除此记录',
-                onPressed: onDelete,
-                icon: const Icon(Icons.close_rounded, size: 18),
+              Text(
+                status,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: meta,
               ),
             ],
           ),
         ),
+        remove,
+      ],
+    );
+    return SecondaryLongPressDetector(
+      onLongPress: onSecondaryLongPress,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: list
+            ? Row(
+                children: [
+                  Flexible(
+                    flex: 2,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 216),
+                      child: cover,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(flex: 3, child: caption),
+                ],
+              )
+            : Column(children: [cover, const SizedBox(height: 10), caption]),
       ),
     );
   }

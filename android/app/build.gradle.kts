@@ -5,21 +5,21 @@ plugins {
     id("kotlin-android")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
-    // .py 蜘蛛的 CPython 运行时（3.12，随 APK 内置；Android 禁止执行数据目录里的下载文件）。
+    // .py 蜘蛛的 CPython 运行时随 APK 内置。
     id("com.chaquo.python")
 }
 
-// Chaquopy 只为 abiFilters 中的 ABI 打包 Python，而 Python 3.12 只有 64 位。
-// Flutter 默认会把 armeabi-v7a 也加进 abiFilters，必须在脚本体里覆盖掉，
-// 否则 APK 会声明支持 32 位 ARM，安装后加载 libpython 直接崩溃。
-// `target-platform` 是 Flutter 工具传给 Gradle 的属性；没有传时按 64 位通用包处理。
+// 仅单独指定 android-arm 时启用 TV 兼容版。Flutter 默认的多架构列表也含有
+// android-arm，必须继续过滤它，避免将不完整的 32 位库混入 Python 3.12 包。
 val flutterTargetPlatforms =
     (project.findProperty("target-platform") as? String)
         ?.split(",")
         ?.map { it.trim() }
         ?.filter { it.isNotEmpty() }
         ?: emptyList()
+val tvArm32 = flutterTargetPlatforms == listOf("android-arm")
 val pythonAbis = buildList {
+    if (tvArm32) add("armeabi-v7a")
     if (flutterTargetPlatforms.isEmpty() ||
         flutterTargetPlatforms.any { it == "android-arm64" }
     ) {
@@ -33,8 +33,15 @@ val pythonAbis = buildList {
 }
 if (pythonAbis.isEmpty()) {
     throw GradleException(
-        "Python 运行时仅支持 64 位 Android；请使用 --target-platform android-arm64 或 android-x64",
+        "请选择 android-arm64、android-x64，或为 TV 单独指定 android-arm",
     )
+}
+
+// 全功能版依赖 ARM64 Node 运行时，不能跟随 TV 切换到 32 位。
+androidComponents {
+    if (tvArm32) {
+        beforeVariants(selector().withFlavor("edition" to "full")) { it.enable = false }
+    }
 }
 
 android {
@@ -57,7 +64,7 @@ android {
         // Chaquopy 17 要求 minSdk ≥ 24；Flutter 3.47 的默认值也是 24。
         minSdk = 24
         targetSdk = flutter.targetSdkVersion
-        // 只保留本次构建实际需要的 64 位 ABI：Chaquopy 会按这个列表裁剪 Python 运行库。
+        // Chaquopy 会按这个列表裁剪 Python 运行库。
         ndk {
             abiFilters.clear()
             abiFilters.addAll(pythonAbis)
@@ -105,8 +112,8 @@ android {
     }
 
     // 两个构建变体：
-    //   full —— 现有全功能版（沉浸 + 常规 UI + 一起看 + DLNA + 外部播放器）
-    //   tv   —— TV 精简版（只有沉浸界面；砍掉一起看 / DLNA / 外部播放器 / JVM 资源）
+    //   full —— 现有全功能版（沉浸 + 常规 UI + 一起看 + 外部播放器）
+    //   tv   —— TV 精简版（只有沉浸界面；砍掉一起看 / 外部播放器 / JVM 资源）
     //
     // Dart 侧通过 --dart-define=MISA_TV=true 配合，让不用的页面被 tree-shake；
     // 这里只负责「资源与清单层面」的裁剪（字体、assets）。
@@ -125,6 +132,15 @@ android {
 
     packaging {
         jniLibs {
+            // Node 启动器必须由系统解压到 nativeLibraryDir 后执行；
+            // Android 10+ 不允许 exec 应用数据目录里的文件。
+            //
+            // AGP 要求用它替代 manifest 里的 android:extractNativeLibs="true"：
+            // 两者同时出现会让 packageFullRelease 直接失败（实测报错原文
+            // "android:extractNativeLibs is set to true ... instead set
+            // android.packagingOptions.jniLibs.useLegacyPackaging"）。
+            // 所以 manifest 里那条属性必须删掉，不能靠注释说明。
+            useLegacyPackaging = true
             // 双保险：Flutter 的 configureAbis 会在插件 apply 时把所有默认 ABI 加回来，
             // 这里按本次实际构建的 ABI 再把不用的目录排除一次。1.2.0 的 APK 因此
             // 多带了 armv7/x86_64 的 ffmpeg/mdk，约 25 MB。
@@ -163,18 +179,30 @@ android {
             // 回退 debug 的后果是：用户装过一个版本后，新版本因为用的是另一个
             // debug keystore（换机器 / 换 CI runner 就会变）而无法覆盖安装。
             // 与其发一个「装不上」的包，不如在构建阶段就报错。
+            //
+            // 唯一例外：显式设置 MISA_ALLOW_DEBUG_SIGNING=true（ADR 003 §16.15）。
+            // 这是给没有发布 keystore 的环境产出「验证用」包（AOT + R8 同形态但
+            // debug 签名），产物不可对外分发；发布流程永远不得开启该变量。
             signingConfig = signingConfigs.findByName("release")
-                ?: throw GradleException(
-                    "缺少 Android 正式签名配置，release 构建已中止。\n" +
-                        "原因是 debug keystore 每台机器不同，用它签的包无法覆盖安装" +
-                        "（用户会看到「签名冲突」）。\n" +
-                        "请配置以下 4 个环境变量后重试：\n" +
-                        "  ANDROID_KEYSTORE_PATH    keystore 文件路径（.jks）\n" +
-                        "  ANDROID_STORE_PASSWORD   keystore 密码\n" +
-                        "  ANDROID_KEY_ALIAS        密钥别名\n" +
-                        "  ANDROID_KEY_PASSWORD     密钥密码\n" +
-                        "本地调试可用 --debug 构建，那条路径不受影响。",
-                )
+                ?: if (System.getenv("MISA_ALLOW_DEBUG_SIGNING") == "true") {
+                    logger.warn(
+                        "警告：MISA_ALLOW_DEBUG_SIGNING=true，release 构建回退 debug 签名。" +
+                            "该产物仅限真机验证，不可发布或分发。",
+                    )
+                    signingConfigs.getByName("debug")
+                } else {
+                    throw GradleException(
+                        "缺少 Android 正式签名配置，release 构建已中止。\n" +
+                            "原因是 debug keystore 每台机器不同，用它签的包无法覆盖安装" +
+                            "（用户会看到「签名冲突」）。\n" +
+                            "请配置以下 4 个环境变量后重试：\n" +
+                            "  ANDROID_KEYSTORE_PATH    keystore 文件路径（.jks）\n" +
+                            "  ANDROID_STORE_PASSWORD   keystore 密码\n" +
+                            "  ANDROID_KEY_ALIAS        密钥别名\n" +
+                            "  ANDROID_KEY_PASSWORD     密钥密码\n" +
+                            "本地调试可用 --debug 构建，那条路径不受影响。",
+                    )
+                }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles("proguard-rules.pro")
@@ -188,9 +216,8 @@ android {
 // Android wheel 仓库（chaquo.com/pypi-13.1）提供。
 chaquopy {
     defaultConfig {
-        // Chaquopy 的 buildPython 需要同主次版本（3.12）：Windows 上会自动找
-        // `py -3.12`，CI 由 setup-python 提供。
-        version = "3.12"
+        // Chaquopy 从 Python 3.12 起仅支持 64 位。构建机的 Python 主次版本需一致。
+        version = if (tvArm32) "3.11" else "3.12"
         pip {
             install("requests")
             install("urllib3")
@@ -223,6 +250,11 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+
+    // 更新 APK 通过 FileProvider 以 content:// 交给系统安装器。
+    implementation("androidx.core:core-ktx:1.13.1")
+
     // 核心库脱糖运行时（与 compileOptions.isCoreLibraryDesugaringEnabled 配套）。
     // hook-release.aar 的 AAR 元数据要求 nio flavor 且 >= 2.1.5，普通 flavor 会被拒。
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
@@ -242,6 +274,13 @@ dependencies {
     implementation("com.google.code.gson:gson:2.10.1")
     implementation("org.jsoup:jsoup:1.16.1")
     implementation("com.alibaba:fastjson:1.2.83")
+
+    // 嗷呜系壳（*Amns）的网盘扫码登录要自己生成 / 解析二维码，用的是 ZXing 核心库
+    // （BarcodeFormat / EncodeHintType / MultiFormatWriter / RGBLuminanceSource …）。
+    // 宿主没有这个库时点「扫码登录」直接抛
+    // `NoClassDefFoundError: Failed resolution of: Lcom/google/zxing/EncodeHintType;`。
+    // 只要 core，不需要 android-embedded（它自带扫描界面，壳不用）。
+    implementation("com.google.zxing:core:3.5.3")
 }
 
 flutter {

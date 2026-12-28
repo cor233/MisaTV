@@ -14,6 +14,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'drive_descriptor.dart';
+import 'drive_guest.dart' show GuestShareFile;
 import 'quark_session_io.dart' show mergeSetCookies, sanitizeCookie;
 
 const _ref = 'https://drive.uc.cn/';
@@ -205,6 +206,7 @@ UcShareRef? extractUcShare(String text, {String flag = ''}) {
 /// 把文本解析为可播直链（全局串行；无转存兜底）。
 Future<NativeDriveLink> resolveUcDirect(
   String text, {
+  GuestShareFile? selectedFile,
   required String cookie,
   String flag = '',
   String episodeName = '',
@@ -212,6 +214,7 @@ Future<NativeDriveLink> resolveUcDirect(
   return _enqueueUc(
     () => _resolveUcDirectInner(
       text,
+      selectedFile: selectedFile,
       cookie: cookie,
       flag: flag,
       episodeName: episodeName,
@@ -221,6 +224,7 @@ Future<NativeDriveLink> resolveUcDirect(
 
 Future<NativeDriveLink> _resolveUcDirectInner(
   String text, {
+  required GuestShareFile? selectedFile,
   required String cookie,
   required String flag,
   required String episodeName,
@@ -288,11 +292,22 @@ Future<NativeDriveLink> _resolveUcDirectInner(
       : ref.name;
   _UcShareFile? file;
   try {
-    file = await _resolveShareFile(ref.fileId, fetchPage, preferName);
+    file = selectedFile == null || selectedFile.token.isEmpty
+        ? await _resolveShareFile(
+            selectedFile?.fid ?? ref.fileId,
+            fetchPage,
+            selectedFile == null ? preferName : '',
+          )
+        : _UcShareFile(
+            fid: selectedFile.fid,
+            token: selectedFile.token,
+            name: selectedFile.name,
+            size: selectedFile.size,
+          );
   } catch (e) {
     return NativeDriveLink.failed('分享列表读取失败（${_briefError(e)}）');
   }
-  if (file == null) {
+  if (file == null || (selectedFile != null && file.fid != selectedFile.fid)) {
     return NativeDriveLink.failed('分享内未定位到目标文件（可能已失效或集数不匹配）');
   }
   if (file.token.isEmpty) {

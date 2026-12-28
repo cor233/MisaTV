@@ -1,9 +1,11 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../app.dart';
 import '../../models/site_config.dart';
 import 'empty_state.dart';
 import 'glass.dart';
+import 'repo_picker.dart';
+import 'site_favorites.dart';
 
 Future<void> showSourcePicker(BuildContext context) async {
   await showModalBottomSheet(
@@ -70,6 +72,16 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
             Row(
               children: [
                 Text('选择站点', style: theme.textTheme.titleLarge),
+                IconButton(
+                  tooltip: '站点收藏夹',
+                  icon: const Icon(Icons.favorite_rounded),
+                  onPressed: () async {
+                    final selected = await showSiteFavorites(context);
+                    if (selected && context.mounted) {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                ),
                 const Spacer(),
                 Text(
                   '${app.usableSites.length} 个可用 / ${sites.length} 个已导入',
@@ -78,13 +90,28 @@ class _SourcePickerSheetState extends State<_SourcePickerSheet> {
               ],
             ),
             const SizedBox(height: 12),
-            // 快捷切换**点播订阅**：不用再绕去设置页。
-            if (app.vodProfiles.isNotEmpty) ...[
+            // 快捷切换订阅：单仓用芯片；多仓只露仓库名，点开再选子仓，
+            // 避免几十个子仓铺满弹层。
+            if (app.standaloneVodProfiles.isNotEmpty) ...[
               _PickerChips(
                 label: '点播订阅',
                 activeId: app.activeProfileId ?? '',
-                options: [for (final p in app.vodProfiles) (p.id, p.name)],
-                onTap: app.activateProfile,
+                options: [
+                  for (final p in app.standaloneVodProfiles) (p.id, p.name),
+                ],
+                onTap: (id) => activateProfileWithFeedback(context, id),
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (app.depotGroups.isNotEmpty) ...[
+              _PickerChips(
+                label: '多仓',
+                activeId: app.activeProfile?.depotId ?? '',
+                options: [
+                  for (final g in app.depotGroups)
+                    (g.id, '${g.name}（${g.children.length}）'),
+                ],
+                onTap: (id) => showRepoPicker(context, initialDepotId: id),
               ),
               const SizedBox(height: 10),
             ],
@@ -284,6 +311,7 @@ class _SiteTile extends StatelessWidget {
                 ],
               ),
             ),
+            SiteFavoriteButton(site: site),
             if (active)
               Icon(
                 Icons.check_circle_rounded,

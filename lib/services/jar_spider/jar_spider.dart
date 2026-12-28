@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -15,12 +16,19 @@ import '../../core/platform/process_job.dart';
 import '../../core/net/doh_client_io.dart';
 import '../../core/net/proxy_runtime.dart';
 import '../../core/net/url_utils.dart';
+import '../../core/utils/async_serial_queue.dart';
 import '../../core/utils/file_url.dart';
 import '../../models/site_config.dart';
+import '../../models/spider_dialog.dart';
 import '../../models/vod.dart';
+import 'catalog_fallback.dart';
+import '../bundled_runtime.dart';
 import '../drive/baidu_native.dart';
+import '../drive/drive_descriptor.dart';
 import '../drive/drive_ext.dart';
+import '../drive/quark_guest.dart';
 import '../drive/quark_native.dart';
+import '../drive/uc_guest.dart';
 import '../drive/uc_native.dart';
 import '../runtime_extension.dart';
 import '../jvm/arm_bridge_runtime.dart';
@@ -30,10 +38,28 @@ import '../movie_parser.dart';
 import '../play_result_parser.dart';
 import '../search_round.dart';
 import 'bili_dash_fallback.dart';
+import 'dex_big_string.dart';
 import 'hyms_native.dart';
+import 'jar_cache_spec.dart';
+import 'payload_shim_repair.dart';
+import 'serve_pool_key.dart';
 import 'spider_env.dart';
+import 'spider_failure.dart';
 import 'spider_host.dart';
 export 'jar_spider_android.dart';
+
+typedef SpiderPlaybackDialogPresenter = Future<void> Function(
+  SpiderDialogEvent dialog,
+  SpiderDialogHost host,
+  Future<void> dismissed,
+);
+
+SpiderPlaybackDialogPresenter? _spiderPlaybackDialogPresenter;
+
+/// Installs the desktop modal route used by source-native playback authorization dialogs.
+void setSpiderPlaybackDialogPresenter(SpiderPlaybackDialogPresenter presenter) {
+  _spiderPlaybackDialogPresenter = presenter;
+}
 
 /// 下载到的内容 md5 与订阅声明不一致（通常是 CDN 回了错误页），可重连重试。
 class _JarChecksumException implements Exception {
@@ -149,6 +175,11 @@ class JarSpiderService {
 
   final Map<String, String> Function()? driveTokens;
 
+  /// 网盘「免登录直链」是否开启（功能页开关，默认关）。
+  ///
+  /// 开启后：未绑定夸克 / UC 账号、或账号链路解链失败时，再试一次游客取链。
+  bool Function()? guestDriveEnabled;
+
   /// 网盘登录附带的其他种子键（如 UC TV Token 的 `Wex_ucpan_token` / `Wex_ucpan_device_id`）。
   final Map<String, String> Function()? driveSeed;
 
@@ -158,7 +189,15 @@ class JarSpiderService {
 
   /// 正在为播放而常驻的取流进程（壳内自解链 / 多线程取流服务就在它内存里）。
   JarSpiderHost? _playHost;
+  JarSpiderHost? _pendingPlayHost;
+  JarSpiderHost? _scanHost;
+  JarSpiderHost? _pendingScanHost;
+  String? _scanSourceKey;
   Timer? _playReaper;
+  Timer? _scanReaper;
+  _PlaybackScanAttempt? _activePlaybackScanAttempt;
+  final AsyncSerialQueue _playQueue = AsyncSerialQueue();
+  int _playQueueGeneration = 0;
 
   /// 播放回退专用的 serve host（唯一 pool key，播放结束后直接关闭）。
   JarServeHost? _playServeHost;
@@ -217,6 +256,12 @@ class JarSpiderService {
   /// 用户重开同一集时省掉这一段。
   final Set<String> _nativeDriveDead = {};
 
+  /// 免登录（游客）取链本会话已判失败的分享（`provider|分享参数`）。
+  ///
+  /// 游客接口无 SLA：同一份分享参数失败一次后再打只会再失败一次，
+  /// 记下来省掉用户重开同一集时的白等。
+  final Set<String> _guestDriveDead = {};
+
   /// 浏览 / 搜索用常驻进程池：同一份 jar 最多 3 个 host。
   ///
   /// serve 在主线程顺序执行（加固壳在池化线程上解析不出站点基址），所以并发度
@@ -245,6 +290,9 @@ class JarSpiderService {
 
   /// 当前生效的池大小（供界面回显）。
   int get servePoolSize => _servePoolMax;
+
+  /// 桌面端共用 JVM 的搜索并发上限；其他运行时由各自的执行器调度。
+  int? get searchPoolLimit => Platform.isAndroid ? null : servePoolSize;
 
   /// 设置每个 JAR 源的常驻 JVM 上限；超出范围会被夹紧。
   ///
@@ -359,6 +407,29 @@ class JarSpiderService {
   /// 已经预热过（或正在预热）的源：同一个源只预热一次，避免反复拉起 JVM。
   final Set<String> _warmed = {};
 
+  /// 正在跑的预热：key 与 [_warmed] 一致，真实请求据此等待。
+  final Map<String, Future<void>> _warming = {};
+
+  static String _warmKeyOf(SourceBean site) =>
+      '${site.key}\u0000${site.jar}\u0000${site.api}';
+
+  /// 同源预热还在跑时等它做完。
+  ///
+  /// 预热与用户打开首页往往同时发生，两条链路都要「下载 JRE → dex 转换 → 起 JVM
+  /// → `init()` 解挑战」，抢同一份产物与进程，结果就是首次加载失败或两边都变慢。
+  /// 真实请求等预热结束再复用已经热好的 host，比各起各的快。
+  ///
+  /// 带超时：预热卡住时不能让首页永远等下去，超时后照常自己冷启动。
+  Future<void> _awaitWarmUp(SourceBean site) async {
+    final pending = _warming[_warmKeyOf(site)];
+    if (pending == null) return;
+    try {
+      await pending.timeout(const Duration(seconds: 90));
+    } catch (_) {
+      // 预热失败 / 超时都不影响真实请求：它会自己走一遍冷启动。
+    }
+  }
+
   /// 后台预热一个 JAR 源的常驻 host。
   ///
   /// 为什么需要它：JAR 源的**首次**调用要下载 JRE、做 jar→dex 转换、起 JVM、
@@ -377,13 +448,15 @@ class JarSpiderService {
   }) async {
     if (!site.isJarSpider) return false;
     if (!runtimeReady) return false;
-    final key = '${site.key}\u0000${site.jar}\u0000${site.api}';
+    final key = _warmKeyOf(site);
     if (!_warmed.add(key)) return true; // 已经预热过 / 正在预热
 
+    final done = Completer<void>();
+    _warming[key] = done.future;
     try {
-      // 用 home 而不是直接起 host：home 走的是和真实搜索完全相同的链路
-      // （加载脚本 → 起 serve host → spider.init → 首次请求），预热才有意义。
-      await home(site).timeout(timeout ?? const Duration(seconds: 90));
+      // 用 _home 而不是 home：预热自己不能再等自己（会死锁）。_home 走的是和真实
+      // 请求完全相同的链路（加载脚本 → 起 serve host → spider.init → 首次请求）。
+      await _home(site).timeout(timeout ?? const Duration(seconds: 90));
       _touchServe(site.key);
       AppLog.i('jar', '预热完成 ${site.key}');
       return true;
@@ -392,12 +465,14 @@ class JarSpiderService {
       _warmed.remove(key);
       AppLog.i('jar', '预热跳过 ${site.key}：${redactUrl('$e')}');
       return false;
+    } finally {
+      _warming.remove(key);
+      done.complete();
     }
   }
 
   /// 该源是否已经预热过（诊断 / 测试用）。
-  bool isWarmed(SourceBean site) =>
-      _warmed.contains('${site.key}\u0000${site.jar}\u0000${site.api}');
+  bool isWarmed(SourceBean site) => _warmed.contains(_warmKeyOf(site));
 
   /// 配置级的全局 spider jar（`SiteConfig.spider`），站点自带 `jar` 时优先站点。
   String globalJar = '';
@@ -405,6 +480,7 @@ class JarSpiderService {
   final Map<String, String> _converted = {};
   final Map<String, Future<String>> _converting = {};
   final Map<String, List<String>> _zipNamesCache = {};
+  final Map<String, Future<void>> _payloadShimBuilds = {};
   final Map<String, int> _zipSizeCache = {};
 
   /// 无 `.so/.guard` 的新壳（aowu 等）：dex 里是否带壳入口（按 jar 指纹缓存）。
@@ -413,7 +489,9 @@ class JarSpiderService {
   /// 转换产物格式版本：修复规则（super 自递归 / NEW 抽象类误译）变化时 +1。
   ///
   /// 产物文件名带版本号，旧产物不会再被复用；被占用的旧文件留到下次清理。
-  static const _convertedRev = 1;
+  /// v2：新增 DEX 超限字符串常量（>65535 字节）的预修补 + 转换后还原，旧产物里
+  /// 那个常量池已损坏的 class 不能再用。
+  static const _convertedRev = 2;
 
   /// 解包后仍需 ARM native 的类（`jarKey|className`），本次会话内不再试 shell-shim。
   final Set<String> _nativeOnly = {};
@@ -430,8 +508,10 @@ class JarSpiderService {
   /// `payloads/<jar>/index.json` 的内存镜像（className → 已验证可用的包文件名）。
   final Map<String, Map<String, String>> _payloadIndexCache = {};
 
-  /// 同一 jar 的周更只跑一次，避免并发请求同时下载/替换。
-  final Map<String, Future<void>> _jarRefreshLocks = {};
+  /// 启动检查、手动刷新和首次加载共用同一把下载锁。
+  final Map<String, ({Future<File> task, bool force})> _jarRefreshLocks = {};
+  final Map<String, DateTime> _checkedJars = {};
+  final Set<String> _inUseJars = {};
 
   /// 原生解包串行闸门：多个搜索 worker 同时首次命中加固壳时，只允许一只 unidbg
   /// 进程在跑；排队者拿到锁后若 payload 已生成就直接走快路径（避免 3×768m 同时驻留）。
@@ -444,40 +524,118 @@ class JarSpiderService {
   // ---------------------------------------------------------------------------
   // 调用接口（与 JS / PY 蜘蛛同构）
   // ---------------------------------------------------------------------------
+  final _alistLogins = <String, Future<String>>{};
+  final _alistReady = <String, (String, String, String)>{};
+
+  /// 已确认无法登录的站点（宿主缺 JNA / 旧 jar 不认 `alistLogin`）。
+  ///
+  /// 不记的话每次 `_loadHome` 都会为它再起一只一次性 JVM（实测白白多等几秒）。
+  final _alistSkipped = <String>{};
+  static const _alistExpired = 'AList登录已失效，请返回AList首页重试';
+
+  bool supportsAListLogin(SourceBean site) =>
+      Platform.isWindows &&
+      site.isJarSpider &&
+      _className(site) == 'com.github.catvod.spider.AListSh';
+
+  bool _usesAListLoginPool(SourceBean site) =>
+      supportsAListLogin(site) &&
+      alistLoginOrigin(site.ext) != null &&
+      !_alistSkipped.contains(site.key);
+
+  /// Returns false only for a cancelled prompt. Unsupported sources keep loading.
+  Future<bool> prepareAListLogin(
+    SourceBean site,
+    Future<Map<String, String>?> Function(String origin) prompt,
+  ) async {
+    if (!supportsAListLogin(site)) return true;
+    final origin = alistLoginOrigin(site.ext);
+    if (origin == null) return true;
+    final identity = (site.api, _jarUrlOf(site), site.ext);
+    if (_alistReady[site.key] == identity) return true;
+    // 已知这台设备起不了登录桥：直接放行，别再每次起 JVM。
+    if (_alistSkipped.contains(site.key)) return true;
+    final pending = _alistLogins[origin];
+    if (pending != null) return await pending != 'cancelled';
+    final login = _invoke(
+      site,
+      'alistLogin',
+      const [],
+      alistPrompt: (server) async {
+        final uri = Uri.tryParse(server);
+        if (uri == null ||
+            (uri.scheme != 'http' && uri.scheme != 'https') ||
+            uri.host.isEmpty ||
+            uri.userInfo.isNotEmpty ||
+            uri.origin != origin) {
+          throw SourceException('AList 登录服务器与订阅配置不一致');
+        }
+        return prompt(origin);
+      },
+    );
+    _alistLogins[origin] = login;
+    try {
+      final status = await login;
+      if (status == 'ready') {
+        _alistReady[site.key] = identity;
+        _alistSkipped.remove(site.key);
+      } else if (status == 'skipped') {
+        _alistSkipped.add(site.key);
+      }
+      return status != 'cancelled';
+    } finally {
+      _alistLogins.remove(origin);
+    }
+  }
+
+  Future<String?> _alistJna() async {
+    final bundled = BundledRuntime.locate('unidbg');
+    if (bundled != null) {
+      final jna = File(p.join(bundled.path, 'jna-5.10.0.jar'));
+      if (await jna.exists() && await jna.length() > 1024) return jna.path;
+    }
+    final jars = await ArmBridgeRuntime.instance.jarPaths();
+    for (final jar in jars) {
+      if (p.basename(jar).startsWith('jna-')) return jar;
+    }
+    return null;
+  }
+
+  /// 首页内容。真实请求会先等同源的预热跑完，避免两条冷启动链路抢同一份产物。
   Future<CmsResult> home(SourceBean site) async {
-    final text = await _invokeWithAowuFallback(site, 'homeContent', const []);
+    await _awaitWarmUp(site);
+    return _home(site);
+  }
+
+  Future<CmsResult> _home(SourceBean site) async {
+    final text = await _invokeHomeContent(site);
     _throwIfError(text);
     final body = MovieParser.parseJson(text);
     var items = MovieParser.toItems(body.movie, site.key);
-    final classes = body.classes;
-    if (items.isEmpty) {
-      final extra = await _invokeWithAowuFallback(
-        site,
-        'homeVideoContent',
-        const [],
-      );
-      if (extra.trim().isNotEmpty) {
-        final more = MovieParser.parseJson(extra);
-        final extraItems = MovieParser.toItems(more.movie, site.key);
-        if (extraItems.isNotEmpty) items = extraItems;
+    var classes = body.classes;
+    if (items.isEmpty || classes.isEmpty) {
+      try {
+        final extra = await _invokeWithAowuFallback(
+          site,
+          'homeVideoContent',
+          const [],
+        );
+        if (extra.trim().isNotEmpty) {
+          final more = MovieParser.parseJson(extra);
+          if (classes.isEmpty) classes = more.classes;
+          if (items.isEmpty) items = MovieParser.toItems(more.movie, site.key);
+        }
+      } catch (_) {
+        if (classes.isEmpty && items.isEmpty) rethrow;
+        // 可选的推荐接口失败时保留已有分类和首页条目。
       }
     }
     if (items.isEmpty && classes.isNotEmpty) {
-      try {
-        final fallback = await category(site, classes.first.id, '1', const {});
-        if (fallback.items.isNotEmpty) {
-          return CmsResult(
-            classes: classes,
-            items: fallback.items,
-            page: fallback.page,
-            pagecount: fallback.pagecount == 0 ? 1 : fallback.pagecount,
-            total: fallback.total == 0 ? fallback.items.length : fallback.total,
-            homeFallback: true,
-          );
-        }
-      } catch (_) {
-        // 回退失败不影响分类浏览
-      }
+      final fallback = await firstAvailableCategory(
+        classes,
+        (id) => category(site, id, '1', const {}),
+      );
+      if (fallback != null) return fallback;
     }
     return CmsResult(
       classes: classes,
@@ -486,6 +644,34 @@ class JarSpiderService {
       pagecount: body.movie?.pagecount ?? 0,
       total: body.movie?.recordcount ?? 0,
     );
+  }
+
+  /// `homeContent` 首次调用失败时自动重试一次。
+  ///
+  /// 为什么需要：JAR 源的**第一次**调用要走完整条冷启动链路（下载 JRE → jar→dex
+  /// 转换 → 起 JVM → 蜘蛛 `init()` 解挑战），而启动后的后台预热
+  /// （[warmUpSite]）与用户打开首页往往同时进行，两条链路抢同一份产物与进程。
+  /// 实测表现为「首次加载失败、点一下重试就正常」——因为重试时预热已经跑完。
+  ///
+  /// 只重试一次，且明确不可恢复的失败不重试（403 拒绝、需要 ext、运行时缺失）：
+  /// 那些重试多少次都一样，白等一倍时间。
+  Future<String> _invokeHomeContent(SourceBean site) async {
+    try {
+      return await _invokeWithAowuFallback(site, 'homeContent', const []);
+    } catch (e) {
+      if (!_retryableFirstHomeCall(e)) rethrow;
+      AppLog.w('jar', 'homeContent 首次调用失败，延迟后重试一次 ${site.key}：$e');
+      // 留一点时间让并发预热把冷启动那几步做完。
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      return _invokeWithAowuFallback(site, 'homeContent', const []);
+    }
+  }
+
+  static bool _retryableFirstHomeCall(Object error) {
+    final kind = classifySpiderFailure(error).kind;
+    return kind != SpiderFailureKind.accessDenied &&
+        kind != SpiderFailureKind.needsExt &&
+        kind != SpiderFailureKind.runtimeMissing;
   }
 
   Future<CmsResult> category(
@@ -628,10 +814,12 @@ class JarSpiderService {
         }
       }
     }
+    var tryGuest = false;
     final ucCookie = (tokens['uc'] ?? '').trim();
     if (looksLikeUcShare(id, flag: flag)) {
       if (ucCookie.isEmpty) {
-        AppLog.w('drive', 'UC 分享播放但未绑定账号，回退 jar：${shorten(id, 80)}');
+        AppLog.w('drive', 'UC 分享播放但未绑定账号，尝试免登录直链：${shorten(id, 80)}');
+        tryGuest = true;
       } else {
         final link = await resolveUcDirect(
           id,
@@ -644,6 +832,7 @@ class JarSpiderService {
           return PlayResult(url: link.url, flag: flag, headers: link.headers);
         }
         AppLog.w('drive', 'UC 免转存解链失败：${link.reason}');
+        tryGuest = true;
       }
     }
     // 夸克线路在桌面端优先走蜘蛛的多线程代理（/chunk 或 5266），避免原生单线程
@@ -652,13 +841,66 @@ class JarSpiderService {
     final quarkCookie = (tokens['quark'] ?? '').trim();
     if (looksLikeQuarkShare(id, flag: flag)) {
       if (quarkCookie.isEmpty) {
-        AppLog.w('drive', '夸克分享播放但未绑定账号，回退 jar：${shorten(id, 80)}');
+        AppLog.w('drive', '夸克分享播放但未绑定账号，尝试免登录直链：${shorten(id, 80)}');
+        tryGuest = true;
       } else {
         AppLog.i('drive', '夸克线路跳过单线程免转存直链，优先走蜘蛛多线程代理');
         _nativeDriveFailed = true;
       }
     }
+    // ★ 免登录兜底：只在「没绑账号」或「账号解链失败」时试，绝不抢蜘蛛的多线程
+    //   代理（已绑账号时游客直链更慢，优先级更低）。
+    if (tryGuest) {
+      final guest = await resolveGuestDrivePlay(flag, id);
+      if (guest != null) return guest;
+    }
     return null;
+  }
+
+  /// 网盘「免登录（游客态）」取链：只在功能页开关打开时生效。
+  ///
+  /// 游客直链不带任何账号 Cookie，播放请求头也完全不同（中继靠 `guest` 标记
+  /// 跳过账号 Cookie 注入），所以返回的 [PlayResult] 一律带 `guest: true`。
+  /// 公开给安卓实现复用（它的 play 不走账号原生解链）。
+  Future<PlayResult?> resolveGuestDrivePlay(String flag, String id) async {
+    if (guestDriveEnabled?.call() != true) return null;
+    final ucLike = looksLikeUcShare(id, flag: flag);
+    final quarkLike = looksLikeQuarkShare(id, flag: flag);
+    if (!ucLike && !quarkLike) return null;
+    final provider = ucLike ? 'uc' : 'quark';
+    final key = driveShareKey(provider, id);
+    if (_guestDriveDead.contains(key)) {
+      AppLog.i('drive', '$provider 免登录取链本会话已判失败，跳过 ${shorten(id, 80)}');
+      return null;
+    }
+    NativeDriveLink? link;
+    if (ucLike) {
+      link = await resolveUcGuest(
+        id,
+        flag: flag,
+        episodeName: extractUcShare(id, flag: flag)?.name ?? '',
+      );
+    }
+    // 壳常把 UC 分享标成「夸克无限」：UC 失败后再按夸克试一次。
+    if ((link == null || !link.ok) && quarkLike && !looksLikeUcCompound(id)) {
+      link = await resolveQuarkGuest(
+        id,
+        flag: flag,
+        episodeName: extractQuarkShare(id, flag: flag)?.name ?? '',
+      );
+    }
+    if (link == null || !link.ok || link.url.isEmpty) {
+      _guestDriveDead.add(key);
+      AppLog.w('drive', '$provider 免登录取链失败：${link?.reason ?? '未识别'}');
+      return null;
+    }
+    AppLog.i('drive', '$provider 免登录直链 ${shorten(link.url, 120)}');
+    return PlayResult(
+      url: link.url,
+      flag: flag,
+      headers: link.headers,
+      guest: true,
+    );
   }
 
   Future<PlayResult?> _resolveNativeQuarkFallback(
@@ -668,7 +910,7 @@ class JarSpiderService {
     if (!looksLikeQuarkShare(id, flag: flag)) return null;
     final tokens = driveTokens?.call();
     final quarkCookie = (tokens?['quark'] ?? '').trim();
-    if (quarkCookie.isEmpty) return null;
+    if (quarkCookie.isEmpty) return resolveGuestDrivePlay(flag, id);
     final ref = extractQuarkShare(id, flag: flag);
     final link = await resolveQuarkDirect(
       id,
@@ -684,92 +926,242 @@ class JarSpiderService {
     return null;
   }
 
+  bool _usesWindowsNativePlaybackScan(String flag) {
+    if (!Platform.isWindows || _spiderPlaybackDialogPresenter == null) {
+      return false;
+    }
+    final lower = flag.toLowerCase();
+    final quark =
+        flag.contains('夸父') || flag.contains('夸克') || lower.contains('quark');
+    final ucSmart = RegExp(r'(优汐|uc).*智', caseSensitive: false).hasMatch(flag);
+    return quark || ucSmart;
+  }
+
+  /// Whether this Windows JAR line can show the source's own playback QR route.
+  bool supportsWindowsNativePlaybackScan(String flag) =>
+      _usesWindowsNativePlaybackScan(flag);
+
+  String _playbackScanSourceKey(SourceBean site) {
+    final ext = enrichSpiderExt(site.ext, driveTokens?.call() ?? const {});
+    return '${site.key}\u0000${site.api}\u0000${_jarUrlOf(site)}\u0000$ext';
+  }
+
   Future<PlayResult?> play(
     SourceBean site,
     String flag,
     String id, {
     List<String> vipFlags = const [],
     bool retryAuth = true,
+  }) {
+    final sourceKey = _playbackScanSourceKey(site);
+    final scanRequest = _usesWindowsNativePlaybackScan(flag);
+    final previous = _activePlaybackScanAttempt;
+    final serialize =
+        scanRequest ||
+        (previous?.interactiveScan ?? false) ||
+        _scanHost != null ||
+        _pendingScanHost != null;
+    if (previous != null && (previous.sourceKey != sourceKey || !serialize)) {
+      if (previous.sourceKey != sourceKey) _playQueueGeneration++;
+      previous.cancelled = true;
+      unawaited(_cancelPendingPlayback(previous));
+    }
+    final generation = _playQueueGeneration;
+    Future<PlayResult?> run() {
+      if (generation != _playQueueGeneration) {
+        return Future.value(PlayResult(url: '', flag: flag, message: '播放已取消'));
+      }
+      return _playNow(site, flag, id, vipFlags: vipFlags, retryAuth: retryAuth);
+    }
+
+    return serialize ? _playQueue.run(run) : run();
+  }
+
+  Future<void> _cancelPendingPlayback(_PlaybackScanAttempt attempt) async {
+    if (!identical(_activePlaybackScanAttempt, attempt)) return;
+    final scan = _pendingScanHost;
+    if (scan != null) {
+      await _releaseScanHost(expected: scan);
+      return;
+    }
+    final host = _pendingPlayHost;
+    if (host != null && identical(_pendingPlayHost, host)) {
+      _pendingPlayHost = null;
+      if (identical(_playHost, host)) _playHost = null;
+      await host.close();
+    }
+  }
+
+  Future<PlayResult?> _playNow(
+    SourceBean site,
+    String flag,
+    String id, {
+    List<String> vipFlags = const [],
+    bool retryAuth = true,
   }) async {
+    final interactiveScan = _usesWindowsNativePlaybackScan(flag);
+    final sourceKey = _playbackScanSourceKey(site);
+    final scanAttempt = _PlaybackScanAttempt(
+      sourceKey: sourceKey,
+      interactiveScan: interactiveScan,
+    );
+    _activePlaybackScanAttempt = scanAttempt;
     await _releasePlayHost();
-    _nativeDriveFailed = false;
-    if (site.api.toLowerCase().contains('hmys')) {
-      final hymsUrl = await _hymsNative?.resolve(id);
-      if (hymsUrl != null) {
-        AppLog.i('jar', '海绵原生两段取链成功 url=${shorten(hymsUrl, 140)}');
-        return PlayResult(
-          url: hymsUrl,
-          flag: flag,
-          headers: const {'Accept': '*/*', 'User-Agent': 'Mozi'},
-        );
+    if (scanAttempt.cancelled) {
+      return PlayResult(url: '', flag: flag, message: '播放已取消');
+    }
+    final oldScanHost = _scanHost;
+    if (oldScanHost != null &&
+        (!oldScanHost.alive || _scanSourceKey != sourceKey)) {
+      await _releaseScanHost(expected: oldScanHost);
+    }
+    if (scanAttempt.cancelled) {
+      return PlayResult(url: '', flag: flag, message: '播放已取消');
+    }
+    String? reusedText;
+    if (interactiveScan) {
+      final cached = _scanHost;
+      if (cached != null && cached.alive && _scanSourceKey == sourceKey) {
+        _scanReaper?.cancel();
+        _scanReaper = null;
+        _pendingScanHost = cached;
+        cached.onPlaybackUserCancel = () => scanAttempt.cancelled = true;
+        try {
+          reusedText = await cached.playAgain([
+            flag,
+            id,
+            vipFlags.join(','),
+          ], timeout: Duration(seconds: site.timeout + 120));
+          if (scanAttempt.cancelled) {
+            await _releasePlayHostForAttempt(scanAttempt);
+            return PlayResult(url: '', flag: flag, message: '扫码授权已取消');
+          }
+          _playHost = cached;
+          _pendingScanHost = null;
+          AppLog.i('jar', '复用已扫码授权的蜘蛛进程 pid=${cached.pid} source=${site.key}');
+        } catch (error) {
+          if (scanAttempt.cancelled) {
+            await _releasePlayHostForAttempt(scanAttempt);
+            return PlayResult(url: '', flag: flag, message: '扫码授权已取消');
+          }
+          AppLog.w('jar', '已扫码蜘蛛续播失败，关闭会话并重新启动：$error');
+          _pendingScanHost = null;
+          await _releaseScanHost(expected: cached);
+        }
       }
     }
-    // 播放地址本身就是百度 / UC 分享（含 FTY 描述符）：先走原生「免转存」取链，
-    // 绕开 jar 侧依赖 App「do=pan」路由的地址（桌面端没有该路由）。
-    final native = await _resolveNativeDrivePlay(flag, id);
-    if (native != null) return native;
-    // 已知这只蜘蛛的 playerContent 不处理 CDN 挑战：直接走专用 serve host，
-    // 不再先起一只必然失败的 --hold 进程。
-    if (_servePlaySites.contains(site.key)) {
-      final preferred = await _playViaServe(site, flag, id, vipFlags);
-      if (preferred != null) return preferred;
-    }
-    // ★ 原生免转存失败后（已绑定凭据但分享参数 / 登录态不对），优先复用
-    //   **浏览池里已经预热好的** serve host 再试一次。
-    //
-    //   实测（2026-11-17 12:29 / 12:33）原生 `-7` 失败后直接走 `--hold`：
-    //     12:29:10 失败 → 12:29:18 hold 就绪（8.0s）→ resolve 9179ms
-    //     12:33:10 失败 → 12:33:19 hold 就绪（9.0s）→ resolve 10251ms
-    //   而启动预热「预热完成 玩偶」留下的 serve host 一直在，取一次
-    //   playerContent 只要 1~3 秒 —— 用户点百度线路时就是这 8 秒白等。
-    //
-    //   只在这一种情形下插入这条快速路径：它的 `playerContent` 与 `--hold` 走
-    //   同一个 SpiderPool 实例语义，拿到的地址形态一致，属于「可能成功、失败也
-    //   不比原来慢」的重试。
-    if (_nativeDriveFailed) {
-      final warm = await _playViaServe(
+    _nativeDriveFailed = false;
+    var text = reusedText ?? '';
+    if (reusedText == null) {
+      if (site.api.toLowerCase().contains('hmys')) {
+        final hymsUrl = await _hymsNative?.resolve(id);
+        if (scanAttempt.cancelled) {
+          return PlayResult(url: '', flag: flag, message: '播放已取消');
+        }
+        if (hymsUrl != null) {
+          AppLog.i('jar', '海绵原生两段取链成功 url=${shorten(hymsUrl, 140)}');
+          return PlayResult(
+            url: hymsUrl,
+            flag: flag,
+            headers: const {'Accept': '*/*', 'User-Agent': 'Mozi'},
+          );
+        }
+      }
+      // 播放地址本身就是百度 / UC 分享（含 FTY 描述符）：先走原生「免转存」取链，
+      // 绕开 jar 侧依赖 App「do=pan」路由的地址（桌面端没有该路由）。
+      final native = await _resolveNativeDrivePlay(flag, id);
+      if (scanAttempt.cancelled) {
+        return PlayResult(url: '', flag: flag, message: '播放已取消');
+      }
+      if (native != null) return native;
+      // 已知这只蜘蛛的 playerContent 不处理 CDN 挑战：直接走专用 serve host，
+      // 不再先起一只必然失败的 --hold 进程。
+      if (!interactiveScan && _servePlaySites.contains(site.key)) {
+        final preferred = await _playViaServe(site, flag, id, vipFlags);
+        if (scanAttempt.cancelled) {
+          return PlayResult(url: '', flag: flag, message: '播放已取消');
+        }
+        if (preferred != null) return preferred;
+      }
+      // ★ 原生免转存失败后（已绑定凭据但分享参数 / 登录态不对），优先复用
+      //   **浏览池里已经预热好的** serve host 再试一次。
+      //
+      //   实测（2026-11-17 12:29 / 12:33）原生 `-7` 失败后直接走 `--hold`：
+      //     12:29:10 失败 → 12:29:18 hold 就绪（8.0s）→ resolve 9179ms
+      //     12:33:10 失败 → 12:33:19 hold 就绪（9.0s）→ resolve 10251ms
+      //   而启动预热「预热完成 玩偶」留下的 serve host 一直在，取一次
+      //   playerContent 只要 1~3 秒 —— 用户点百度线路时就是这 8 秒白等。
+      //
+      //   只在这一种情形下插入这条快速路径：它的 `playerContent` 与 `--hold` 走
+      //   同一个 SpiderPool 实例语义，拿到的地址形态一致，属于「可能成功、失败也
+      //   不比原来慢」的重试。
+      if (!interactiveScan && _nativeDriveFailed) {
+        final warm = await _playViaServe(
+          site,
+          flag,
+          id,
+          vipFlags,
+          reuseWarm: true,
+        );
+        if (scanAttempt.cancelled) {
+          return PlayResult(url: '', flag: flag, message: '播放已取消');
+        }
+        if (warm != null) {
+          AppLog.i('jar', '原生免转存失败后复用预热 serve host 取链成功 ${site.key}');
+          return warm;
+        }
+        AppLog.i('jar', '预热 serve host 也未取到，退回 --hold ${site.key}');
+      }
+      // 加固壳的取流地址指向**这个 JVM 自己**（壳内多线程取流服务 / 宿主代理），
+      // 所以播放必须在「打完结果后不退出」的常驻进程里跑。
+      text = await _invokePlay(
         site,
         flag,
         id,
         vipFlags,
-        reuseWarm: true,
+        retryAuth: retryAuth,
+        scanAttempt: scanAttempt,
       );
-      if (warm != null) {
-        AppLog.i('jar', '原生免转存失败后复用预热 serve host 取链成功 ${site.key}');
-        return warm;
-      }
-      AppLog.i('jar', '预热 serve host 也未取到，退回 --hold ${site.key}');
     }
-    // 加固壳的取流地址指向**这个 JVM 自己**（壳内多线程取流服务 / 宿主代理），
-    // 所以播放必须在「打完结果后不退出」的常驻进程里跑。
-    var text = await _invokePlay(
-      site,
-      flag,
-      id,
-      vipFlags,
-      retryAuth: retryAuth,
-    );
     var result = normalizeSpiderPlay(text, flag);
+    if (scanAttempt.cancelled) {
+      await _releasePlayHostForAttempt(scanAttempt);
+      return PlayResult(url: '', flag: flag, message: '扫码授权已取消');
+    }
     // ★ 已绑定却仍收到「还没有配置 XX Cookie / 请先去配置中心」或夸克 download 404：
     // 常驻 JVM 只在 init 读一次 cookie，且 `__puus` 会过期；先按 winbox 的方式刷新会话
     // （夸克 `/member` 补发新的 `__puus`，判定访客时直接清空凭据），再重写 cookie 文件、
     // 重置蜘蛛进程后重试一次。
     final authProvider = _authProviderOf(result, flag: flag);
-    if (retryAuth && authProvider != null) {
+    if (retryAuth && authProvider != null && !scanAttempt.cancelled) {
       var bound = (driveTokens?.call()[authProvider] ?? '').trim();
       if (bound.isNotEmpty) {
         await refreshDriveSession?.call(authProvider);
+        if (scanAttempt.cancelled) {
+          await _releasePlayHostForAttempt(scanAttempt);
+          return PlayResult(url: '', flag: flag, message: '扫码授权已取消');
+        }
         bound = (driveTokens?.call()[authProvider] ?? '').trim();
       }
       if (bound.isNotEmpty) {
         await _resetForDriveChange();
-        text = await _invokeWithAowuFallback(site, 'playerContent', [
-          flag,
-          id,
-          vipFlags.join(','),
-        ], hold: true);
+        if (scanAttempt.cancelled) {
+          await _releasePlayHostForAttempt(scanAttempt);
+          return PlayResult(url: '', flag: flag, message: '扫码授权已取消');
+        }
+        text = await _invokeWithAowuFallback(
+          site,
+          'playerContent',
+          [flag, id, vipFlags.join(',')],
+          hold: true,
+          scanAttempt: scanAttempt,
+        );
         result = normalizeSpiderPlay(text, flag);
       }
+    }
+    if (scanAttempt.cancelled) {
+      await _releasePlayHostForAttempt(scanAttempt);
+      return PlayResult(url: '', flag: flag, message: '扫码授权已取消');
     }
     // ★ 壳只下发 DASH 时的回退（「高中课堂 / 少儿教育」这类 wex 源的常见形态）。
     // 壳的 playerContent 给的是 127.0.0.1:<jvm>/proxy?do=bili&...&type=mpd +
@@ -789,8 +1181,12 @@ class JarSpiderService {
               cookie: (driveTokens?.call()['bili'] ?? '').trim(),
               flag: result.flag.isEmpty ? flag : result.flag,
             );
+      if (scanAttempt.cancelled) {
+        await _releasePlayHostForAttempt(scanAttempt);
+        return PlayResult(url: '', flag: flag, message: '播放已取消');
+      }
       if (fallback != null) {
-        await _releasePlayHost();
+        await _releasePlayHostForAttempt(scanAttempt);
         return fallback;
       }
       AppLog.w(
@@ -800,8 +1196,11 @@ class JarSpiderService {
       );
     }
     final host = _playHost;
+    if (host != null && result.url.isNotEmpty && host.usedScanDialog) {
+      await _rememberPlaybackScanHost(host, sourceKey);
+    }
     if (text.trim().isEmpty) {
-      await _releasePlayHost();
+      await _releasePlayHostForAttempt(scanAttempt);
       return null;
     }
     if (result.url.isEmpty && result.message.trim().isNotEmpty) {
@@ -818,18 +1217,25 @@ class JarSpiderService {
     // `playerContent` 直接 GET 播放页 —— 全新的 `--hold` 进程没有这份 Cookie，
     // 拿到的是 403 挑战页，于是报「播放参数获取失败」。回退到已经服务过
     // home/detail 的 serve host（同一 SpiderPool 实例、Cookie 还在）再取一次。
-    if (result.url.isEmpty &&
+    if (!scanAttempt.cancelled &&
+        result.url.isEmpty &&
         result.message.trim().isNotEmpty &&
         _looksLikeCdnChallengeFailure(result.message)) {
       AppLog.w('jar', '播放参数为空，回退专用 serve host 重试 ${site.key} flag=$flag');
-      await _releasePlayHost();
+      await _releasePlayHostForAttempt(scanAttempt);
       final fallback = await _playViaServe(site, flag, id, vipFlags);
+      if (scanAttempt.cancelled) {
+        return PlayResult(url: '', flag: flag, message: '播放已取消');
+      }
       if (fallback != null) {
         _servePlaySites.add(site.key);
         return fallback;
       }
       if (result.url.isEmpty) {
         final quarkFallback = await _resolveNativeQuarkFallback(flag, id);
+        if (scanAttempt.cancelled) {
+          return PlayResult(url: '', flag: flag, message: '播放已取消');
+        }
         if (quarkFallback != null) return quarkFallback;
       }
       return result;
@@ -862,7 +1268,7 @@ class JarSpiderService {
           message: result.message,
         );
       }
-      await _releasePlayHost();
+      await _releasePlayHostForAttempt(scanAttempt);
     }
     // 一次性进程（没有常驻 host）返回 /chunk、/proxy 这类本机取流地址时，进程退出后
     // 地址必然失效（播放器只会报 invalid or unsupported media）；不要把它交给播放器。
@@ -941,10 +1347,19 @@ class JarSpiderService {
   ///
   /// 池 key 形如 `<jarKey>|<payload>.jar[|shim][|<后缀>]`，`jarKey` 是 jar 缓存名。
   /// 只挑 `inflight == 0` 的：忙的那只派过去要排队，不如没有。
-  JarServeHost? _pickWarmServeHost(String jarKey) {
+  JarServeHost? _pickWarmServeHost(
+    String jarKey, {
+    bool alistLoginProfile = false,
+  }) {
     JarServeHost? best;
     for (final entry in _servePools.entries) {
-      if (!entry.key.startsWith('$jarKey|')) continue;
+      if (!servePoolKeyMatchesJarProfile(
+        poolKey: entry.key,
+        jarKey: jarKey,
+        alistLoginProfile: alistLoginProfile,
+      )) {
+        continue;
+      }
       for (final host in entry.value) {
         if (!host.alive || host.inflight != 0) continue;
         // 多个候选时优先带宿主代理端口的（壳的 /chunk 依赖它）。
@@ -1012,9 +1427,14 @@ class JarSpiderService {
 
     if (reuseWarm) {
       // 先试「直接拿池里的空闲 host」：零调用、零等待。
-      final raw = await _rawJar(site);
+      // 池 key 已经按「是否 AList 登录档」隔离，这里必须带上同一档位，
+      // 否则 AList 站永远挑不到自己那一档的 host（硬编码 false 时是死分支）。
+      final raw = await acquireJar(site);
       final jarKey = p.basenameWithoutExtension(raw.path);
-      final warm = _pickWarmServeHost(jarKey);
+      final warm = _pickWarmServeHost(
+        jarKey,
+        alistLoginProfile: _usesAListLoginPool(site),
+      );
       if (warm != null) {
         AppLog.i(
           'jar',
@@ -1151,14 +1571,18 @@ class JarSpiderService {
     String id,
     List<String> vipFlags, {
     required bool retryAuth,
+    required _PlaybackScanAttempt scanAttempt,
   }) async {
     try {
-      return await _invokeWithAowuFallback(site, 'playerContent', [
-        flag,
-        id,
-        vipFlags.join(','),
-      ], hold: true);
+      return await _invokeWithAowuFallback(
+        site,
+        'playerContent',
+        [flag, id, vipFlags.join(',')],
+        hold: true,
+        scanAttempt: scanAttempt,
+      );
     } on SourceException catch (e) {
+      if (scanAttempt.cancelled) rethrow;
       final provider = _driveProviderFromFlag(flag);
       if (!retryAuth ||
           provider == null ||
@@ -1172,13 +1596,21 @@ class JarSpiderService {
         'playerContent 失败，刷新 $provider 登录态后重试: ${shorten(e.message, 200)}',
       );
       await refreshDriveSession?.call(provider);
+      if (scanAttempt.cancelled) {
+        throw SourceException('扫码授权已取消');
+      }
       await _resetForDriveChange();
+      if (scanAttempt.cancelled) {
+        throw SourceException('扫码授权已取消');
+      }
       try {
-        return await _invokeWithAowuFallback(site, 'playerContent', [
-          flag,
-          id,
-          vipFlags.join(','),
-        ], hold: true);
+        return await _invokeWithAowuFallback(
+          site,
+          'playerContent',
+          [flag, id, vipFlags.join(',')],
+          hold: true,
+          scanAttempt: scanAttempt,
+        );
       } catch (retryError, stack) {
         AppLog.e('jar', '刷新 $provider 登录态后重试仍失败', retryError, stack);
         rethrow;
@@ -1230,14 +1662,74 @@ class JarSpiderService {
     return text;
   }
 
+  /// 调用蜘蛛的 `action(action)`（TVBox 配置中心 / 扫码登录入口），返回原始 JSON。
+  Future<String> action(SourceBean site, String action) async {
+    final text = await _invokeWithAowuFallback(site, 'action', [action]);
+    _throwIfError(text);
+    // 原始返回单独记一行：上层只打 web/msg 是否解析出来，壳返回空 / 非 JSON /
+    // web.url 不是 http(s) 时从这里能直接看出蜘蛛到底回了什么。
+    AppLog.i(
+      'jar',
+      'action 原文 key=${site.key} action=$action len=${text.length} '
+          'body=${shorten(text.trim(), 300)}',
+    );
+    return text;
+  }
+
+  /// 一次 `action` 调用的完整结果（安卓原生链路用）。
+  ///
+  /// 安卓端蜘蛛自己弹原生 Android 对话框（TVBox / FongMi 语义），宿主必须知道
+  /// 它到底弹没弹，否则会把自己的自绘面板再叠一层上去。桌面端由 stub 捕获对话框
+  /// → Flutter 渲染，用不到这些标记，按「实现了 action、没弹原生框」返回。
+  Future<JarActionOutcome> actionOutcome(SourceBean site, String action) async {
+    final text = await this.action(site, action);
+    return JarActionOutcome(text: text, hasAction: true, dialogShown: false);
+  }
+
+  /// 以「常驻 + 对话框」方式跑一次 action（配置中心原生弹窗）。
+  ///
+  /// aowu / wex 的配置中心不走 `Result.web`，而是弹原生 Android 对话框；桌面端由
+  /// stub 捕获视图树 → 事件推给 Dart（[SpiderDialogEvent]）→ Flutter 渲染 → 用户操作
+  /// 经 [JarDialogSession] 回传宿主。action 本身很快返回，对话框在之后异步弹出，所以
+  /// 必须用 hold 常驻进程，交互结束才关闭。
+  Future<JarDialogSession> actionDialogSession(
+    SourceBean site,
+    String action,
+  ) async {
+    JarDialogSession? session;
+    try {
+      final text = await _invokeWithAowuFallback(
+        site,
+        'action',
+        [action],
+        hold: true,
+        onActionHost: (host, result) {
+          session = JarDialogSession(
+            host,
+            result,
+            reloadLoginList: Platform.isWindows && action == 'LoginShow'
+                ? () => actionDialogSession(site, action)
+                : null,
+          )..start();
+        },
+      );
+      _throwIfError(text);
+      return session ?? (throw SourceException('配置中心对话框进程未就绪'));
+    } catch (_) {
+      await session?.close();
+      rethrow;
+    }
+  }
+
   /// 播放结束/切集时释放常驻取流进程（应用退出时 stdin 关闭，子进程也会自行退出）。
-  Future<void> stopPlayback() => _releasePlayHost();
+  Future<void> stopPlayback() {
+    _playQueueGeneration++;
+    _activePlaybackScanAttempt?.cancelled = true;
+    return _releasePlayHost();
+  }
 
   /// 正在预热的 `/chunk` 地址：同一地址并发点击外部播放器时只发一次探针。
   final Map<String, Future<bool>> _chunkWarmups = {};
-
-  /// 已提示过「声明 md5 与本地内容不一致」的 jar key（同一会话只记一次）。
-  final Set<String> _staleMd5Logged = {};
 
   /// 是否是壳内自带取流服务的本机 `/chunk` 地址。
   static bool isLocalChunkPlayUrl(String url) {
@@ -1412,6 +1904,10 @@ class JarSpiderService {
   void holdPlaybackForExternal() {
     if (_playHost == null && _playServeHost == null) return;
     _playReaper?.cancel();
+    if (_playHost != null && identical(_playHost, _scanHost)) {
+      _playReaper = null;
+      return;
+    }
     _playReaper = Timer(const Duration(hours: 6), () {
       unawaited(_releasePlayHost());
     });
@@ -1430,10 +1926,21 @@ class JarSpiderService {
 
   /// 应用退出：直接结束常驻取流 / 浏览进程，不等 JVM 自己退。
   Future<void> shutdown() async {
+    _playQueueGeneration++;
+    _activePlaybackScanAttempt?.cancelled = true;
     _playReaper?.cancel();
     _playReaper = null;
+    _scanReaper?.cancel();
+    _scanReaper = null;
     final host = _playHost;
     _playHost = null;
+    final pendingHost = _pendingPlayHost;
+    _pendingPlayHost = null;
+    final scanHost = _scanHost;
+    _scanHost = null;
+    _scanSourceKey = null;
+    final pendingScanHost = _pendingScanHost;
+    _pendingScanHost = null;
     final playServe = _playServeHost;
     _playServeHost = null;
     _playServeKey = null;
@@ -1450,17 +1957,72 @@ class JarSpiderService {
     }
     await Future.wait([
       if (host != null) host.killNow(),
+      if (pendingHost != null && !identical(pendingHost, host))
+        pendingHost.killNow(),
+      if (scanHost != null && !identical(scanHost, host)) scanHost.killNow(),
+      if (pendingScanHost != null &&
+          !identical(pendingScanHost, host) &&
+          !identical(pendingScanHost, scanHost))
+        pendingScanHost.killNow(),
       for (final item in hosts) item.killNow(),
     ]);
   }
 
   void _keepPlayHost(JarSpiderHost host) {
     _playReaper?.cancel();
+    _playReaper = null;
+    _playHost = host;
+    if (identical(host, _scanHost)) return;
     // 兜底：播放器异常未回调时，最多留 2 小时
     _playReaper = Timer(const Duration(hours: 2), () {
       unawaited(_releasePlayHost());
     });
-    _playHost = host;
+  }
+
+  Future<void> _rememberPlaybackScanHost(
+    JarSpiderHost host,
+    String sourceKey,
+  ) async {
+    if (!host.alive || !host.usedScanDialog) return;
+    final previous = _scanHost;
+    _scanReaper?.cancel();
+    _scanReaper = null;
+    _scanHost = host;
+    _scanSourceKey = sourceKey;
+    if (previous != null && !identical(previous, host)) {
+      await previous.close();
+    }
+  }
+
+  void _scheduleScanHostReaper(JarSpiderHost host) {
+    if (!identical(_scanHost, host) ||
+        identical(_playHost, host) ||
+        identical(_pendingScanHost, host)) {
+      return;
+    }
+    _scanReaper?.cancel();
+    _scanReaper = Timer(const Duration(hours: 2), () {
+      unawaited(_releaseScanHost(expected: host));
+    });
+  }
+
+  Future<void> _releaseScanHost({JarSpiderHost? expected}) async {
+    final host = _scanHost;
+    if (host == null || (expected != null && !identical(host, expected))) {
+      return;
+    }
+    _scanReaper?.cancel();
+    _scanReaper = null;
+    _scanHost = null;
+    _scanSourceKey = null;
+    if (identical(_playHost, host)) {
+      _playReaper?.cancel();
+      _playReaper = null;
+      _playHost = null;
+    }
+    if (identical(_pendingScanHost, host)) _pendingScanHost = null;
+    if (identical(_pendingPlayHost, host)) _pendingPlayHost = null;
+    await host.close();
   }
 
   /// 回退到 serve host 取流成功后 pin 住它：壳内取流服务就在这只 JVM 里，
@@ -1482,15 +2044,11 @@ class JarSpiderService {
     });
   }
 
-  /// 播放结束：专用 host（pool key 带时间戳）直接关掉，避免连续切集时留下
-  /// 多只 JVM；借来的预热 host 只解除 pin，让它回到浏览池继续待命。
-  Future<void> _releasePlayServeHost() async {
-    final host = _playServeHost;
-    final key = _playServeKey;
-    final borrowed = _playServeBorrowed;
-    _playServeHost = null;
-    _playServeKey = null;
-    _playServeBorrowed = false;
+  Future<void> _disposePlayServeHost(
+    JarServeHost? host,
+    String? key,
+    bool borrowed,
+  ) async {
     if (host == null || key == null) return;
     if (borrowed) {
       // 借来的：留在池里，重置空闲计时器交给正常淘汰。
@@ -1510,13 +2068,52 @@ class JarSpiderService {
     await host.close();
   }
 
-  Future<void> _releasePlayHost() async {
+  Future<void> _releasePlayHost({bool preserveScanHost = true}) async {
     _playReaper?.cancel();
     _playReaper = null;
     final host = _playHost;
     _playHost = null;
-    await host?.close();
-    await _releasePlayServeHost();
+    final pendingHost = _pendingPlayHost;
+    _pendingPlayHost = null;
+    final pendingScanHost = _pendingScanHost;
+    _pendingScanHost = null;
+    final playServe = _playServeHost;
+    final playServeKey = _playServeKey;
+    final playServeBorrowed = _playServeBorrowed;
+    _playServeHost = null;
+    _playServeKey = null;
+    _playServeBorrowed = false;
+    if (pendingScanHost != null) {
+      await _releaseScanHost(expected: pendingScanHost);
+    }
+    if (host != null && identical(host, _scanHost) && preserveScanHost) {
+      _scheduleScanHostReaper(host);
+    } else if (host != null) {
+      if (identical(host, _scanHost)) {
+        await _releaseScanHost(expected: host);
+      } else {
+        await host.close();
+      }
+    }
+    if (pendingHost != null &&
+        !identical(pendingHost, host) &&
+        !identical(pendingHost, pendingScanHost)) {
+      await pendingHost.close();
+    }
+    if (pendingScanHost == null &&
+        host != null &&
+        identical(host, _scanHost) &&
+        !preserveScanHost) {
+      await _releaseScanHost(expected: host);
+    }
+    await _disposePlayServeHost(playServe, playServeKey, playServeBorrowed);
+  }
+
+  Future<void> _releasePlayHostForAttempt(_PlaybackScanAttempt? attempt) async {
+    if (attempt != null && !identical(_activePlaybackScanAttempt, attempt)) {
+      return;
+    }
+    await _releasePlayHost(preserveScanHost: !(attempt?.cancelled ?? false));
   }
 
   /// 播放结果里的「缺少网盘凭据 / 网盘接口失效」提示 → provider（已绑定才重试）。
@@ -1566,8 +2163,10 @@ class JarSpiderService {
   /// 网盘凭据变更后重置蜘蛛进程：常驻 JVM 的 prefs 种子只在启动时读一次，
   /// 不换进程就会一直用「绑定前」的空值（表现：已登录仍提示去配置中心）。
   Future<void> _resetForDriveChange() async {
+    _playQueueGeneration++;
     AppLog.i('jar', '网盘凭据变更：释放常驻取流/浏览进程');
-    await _releasePlayHost();
+    await _releasePlayHost(preserveScanHost: false);
+    await _releaseScanHost();
     for (final key in _servePools.keys.toList()) {
       await _closeServePool(key);
     }
@@ -1582,17 +2181,6 @@ class JarSpiderService {
     final raw = site.jar.trim().isNotEmpty ? site.jar.trim() : globalJar.trim();
     if (raw.isEmpty) return '';
     return raw.split(';').first.trim();
-  }
-
-  String _jarMd5Of(SourceBean site) {
-    final raw = site.jar.trim().isNotEmpty ? site.jar.trim() : globalJar.trim();
-    final parts = raw.split(';');
-    for (var i = 1; i < parts.length - 1; i++) {
-      if (parts[i].trim().toLowerCase() == 'md5') {
-        return parts[i + 1].trim().toLowerCase();
-      }
-    }
-    return '';
   }
 
   /// TVBox 约定：`csp_Xxx` → `com.github.catvod.spider.Xxx`，其余按全类名/补包名。
@@ -1622,12 +2210,14 @@ class JarSpiderService {
   }
 
   /// 配置里引用到的所有 JAR 缓存键：优先订阅声明的 md5，否则用 URL 的 md5。
-  Set<String> jarKeysOf(SiteConfig config) {
-    final keys = <String>{};
+  Set<String> jarKeysOf(SiteConfig config) => _jarSpecs(config).keys.toSet();
+
+  Map<String, JarCacheSpec> _jarSpecs(SiteConfig config) {
+    final keys = <String, JarCacheSpec>{};
     final global = config.spider.trim();
     void add(String raw) {
-      final key = _jarKeyOf(raw);
-      if (key.isNotEmpty) keys.add(key);
+      final spec = JarCacheSpec.parse(raw);
+      if (spec.key.isNotEmpty) keys[spec.key] = spec;
     }
 
     if (global.isNotEmpty) add(global);
@@ -1640,26 +2230,20 @@ class JarSpiderService {
     return keys;
   }
 
-  String _jarKeyOf(String raw) {
-    final spec = raw.trim();
-    if (spec.isEmpty) return '';
-    final parts = spec.split(';');
-    final url = parts.first.trim();
-    for (var i = 1; i < parts.length - 1; i++) {
-      if (parts[i].trim().toLowerCase() == 'md5') {
-        final md5 = parts[i + 1].trim().toLowerCase();
-        if (md5.isNotEmpty) return md5;
-      }
-    }
-    return url.isEmpty ? '' : crypto.md5.convert(utf8.encode(url)).toString();
-  }
-
   /// 删除不再被任何配置引用的 JAR 缓存（原始包、转换产物、解包 payload）。
   ///
   /// 播放中的 JAR 会被 Windows 锁住，删不掉就留到下次启动再清；这里只删
   /// 形如 32 位 md5 的缓存项，不会碰其他文件。
-  Future<void> purgeJarCaches(Set<String> keepKeys) async {
+  Future<void> purgeJarCaches(Set<String> configuredKeys) async {
     final root = (await _cacheDir()).path;
+    final jars = Directory(p.join(root, 'jars'));
+    final keepKeys = {
+      for (final key in configuredKeys)
+        JarCacheEntry.read(jars, key).versionKey,
+      // 旧进程还可能通过旧路径加载资源，已使用过的版本下次启动再清理。
+      for (final key in _inUseJars)
+        if (configuredKeys.contains(key.split('.').first)) key,
+    };
     for (final poolKey in _servePools.keys.toList()) {
       if (keepKeys.contains(poolKey.split('|').first)) continue;
       await _closeServePool(poolKey);
@@ -1676,6 +2260,18 @@ class JarSpiderService {
       for (final entity in dir.listSync()) {
         if (entity is! File) continue;
         final base = p.basenameWithoutExtension(entity.path);
+        if (_jarRefreshLocks.containsKey(base.split('.').first)) continue;
+        if (name == 'jars' &&
+            base.endsWith('.jar') &&
+            p.extension(entity.path) == '.checked') {
+          final owner = p.basenameWithoutExtension(base);
+          if (_isJarKey(owner) && !configuredKeys.contains(owner)) {
+            try {
+              entity.deleteSync();
+            } catch (_) {}
+          }
+          continue;
+        }
         final key = name == 'converted'
             ? _convertedKeyOf(base)
             : (_isJarKey(base) ? base : '');
@@ -1701,199 +2297,204 @@ class JarSpiderService {
     }
   }
 
-  bool _isJarKey(String key) => RegExp(r'^[0-9a-f]{32}$').hasMatch(key);
+  bool _isJarKey(String key) =>
+      RegExp(r'^[0-9a-f]{32}(?:\.[0-9a-f]{32})?$').hasMatch(key);
 
   /// `converted/` 里可能是带版本号的产物（`<key>.v1`），取出原始 key。
   String _convertedKeyOf(String base) {
-    final m = RegExp(r'^([0-9a-f]{32})(?:\.v\d+)?$').firstMatch(base);
+    final m = RegExp(r'^([0-9a-f]{32}(?:\.[0-9a-f]{32})?)(?:\.v\d+)?$')
+        .firstMatch(base);
     return m?.group(1) ?? '';
   }
 
-  Future<File> _rawJar(SourceBean site) async {
-    final url = normalizeHostUrl(_jarUrlOf(site));
-    if (url.isEmpty) {
+  /// 只对以前用过的远程包回源。按订阅键去重，限制大订阅的并发量。
+  /// 启动时可用 ETag 走 304，手动刷新则绕过可能过期的验证器。
+  Future<void> refreshCachedJars(SiteConfig config, {bool force = true}) async {
+    final specs = _jarSpecs(config).values.where(
+      (spec) =>
+          spec.url.startsWith('https://') || spec.url.startsWith('http://'),
+    );
+    if (specs.isEmpty) return;
+    final dir = Directory(p.join((await _cacheDir()).path, 'jars'));
+    if (!dir.existsSync()) return;
+    final pending = specs.iterator;
+    Future<void> worker() async {
+      while (pending.moveNext()) {
+        final spec = pending.current;
+        if (!force && _checkedJars.containsKey(spec.key)) continue;
+        if (!JarCacheEntry.read(dir, spec.key).file.existsSync()) continue;
+        try {
+          await _acquire(spec, dir, refresh: true, force: force);
+        } catch (_) {
+          AppLog.w('jar', '订阅刷新未能更新 JAR，保留原包');
+        }
+      }
+    }
+
+    await Future.wait([worker(), worker()]);
+  }
+
+  /// Android 的本地加载器只接受含 classes.dex 的包。
+  bool get requiresDex => false;
+
+  /// 桌面和 Android 共用远程包、版本标记及刷新锁。
+  Future<File> acquireJar(SourceBean site) async {
+    final spec = JarCacheSpec.parse(
+      site.jar.trim().isNotEmpty ? site.jar : globalJar,
+    );
+    if (spec.url.isEmpty) {
       throw SourceException('该源没有配置 JAR 地址（站点 jar 与订阅 spider 都为空）');
     }
-    final expectMd5 = _jarMd5Of(site);
-    final key = expectMd5.isNotEmpty
-        ? expectMd5
-        : crypto.md5.convert(utf8.encode(url)).toString();
     final dir = Directory(p.join((await _cacheDir()).path, 'jars'));
     dir.createSync(recursive: true);
-    final file = File(p.join(dir.path, '$key.jar'));
+    final file = await _acquire(spec, dir);
+    _inUseJars.add(p.basenameWithoutExtension(file.path));
+    return file;
+  }
 
-    if (file.existsSync() && file.lengthSync() > 1024) {
-      final actual = await _fileMd5(file);
-      final md5Matches = expectMd5.isEmpty || actual == expectMd5;
-      // md5 只作为缓存键和可比对信息：CDN 会在不改内容语义的情况下重新打包，
-      // 实测同一 URL 每次下载长度相同但 md5 不同。声明 md5 对不上时，
-      // 只要本地文件是有效 JAR 就继续用，避免每次启动重复下载。
-      final valid = md5Matches || await _looksLikeSpiderJar(file);
-      if (valid) {
-        if (!md5Matches && _staleMd5Logged.add(key)) {
-          AppLog.i(
-            'jar',
-            '声明 md5 与本地 JAR 不一致，文件结构有效，沿用缓存 '
-                '${redactUrl(url)}',
-          );
-        }
-        // 声明了 md5 的 jar 内容固定；本地 jar 也不做周更。
-        if (expectMd5.isNotEmpty || url.startsWith('file://')) return file;
-        // 无 md5 的远程 jar：最多每 7 天检查一次更新；失败保留旧 jar。
-        final stamp = File('${file.path}.checked');
-        if (_jarCheckFresh(stamp)) return file;
-        final pending = _jarRefreshLocks[key];
-        if (pending != null) {
-          await pending;
-          return file;
-        }
-        final lock = Completer<void>();
-        _jarRefreshLocks[key] = lock.future;
-        try {
-          final oldDigest = await _fileMd5(file);
-          final fresh = File('${file.path}.refresh');
-          try {
-            await _downloadJarWithFallbacks(url, fresh, expectMd5);
-            final newDigest = await _fileMd5(fresh);
-            if (file.existsSync()) {
-              try {
-                file.deleteSync();
-              } catch (_) {
-                if (fresh.existsSync()) fresh.deleteSync();
-                _touchJarStamp(stamp);
-                return file;
-              }
-            }
-            fresh.renameSync(file.path);
-            _touchJarStamp(stamp);
-            if (oldDigest != newDigest) await _invalidateJarArtifacts(key);
-            return file;
-          } catch (_) {
-            if (fresh.existsSync()) {
-              try {
-                fresh.deleteSync();
-              } catch (_) {
-                // 忽略临时文件清理失败
-              }
-            }
-            _touchJarStamp(stamp);
-            return file;
-          }
-        } finally {
-          _jarRefreshLocks.remove(key);
-          if (!lock.isCompleted) lock.complete();
-        }
-      }
-      // 缓存是坏包：删掉重下，否则每次都会拿它去校验。
-      try {
-        file.deleteSync();
-      } catch (_) {
-        // 被占用时保留，后面写新文件会失败并给出提示
-      }
+  Future<File> _acquire(
+    JarCacheSpec spec,
+    Directory dir, {
+    bool refresh = false,
+    bool force = false,
+  }) async {
+    final key = spec.key;
+    final pending = _jarRefreshLocks[key];
+    if (pending != null && force && !pending.force) {
+      // 自动检查可能使用过期的 ETag，不能把用户手动刷新吞掉。
+      // 等自动检查释放锁后再合并同批的手动刷新。
+      await pending.task;
+      return _acquire(spec, dir, refresh: true, force: true);
     }
+    final entry = JarCacheEntry.read(dir, key);
+    final job =
+        pending ??
+        (
+          task: _readOrDownload(spec, entry, refresh: refresh, force: force)
+              .whenComplete(() {
+                _jarRefreshLocks.remove(key);
+              }),
+          force: force,
+        );
+    _jarRefreshLocks[key] = job;
+    if (!refresh &&
+        entry.file.existsSync() &&
+        entry.file.lengthSync() >= 1024) {
+      // 弱网下不要让后台检查拖住已经可用的本地播放。下载任务保留锁直到完成。
+      return job.task.timeout(
+        const Duration(seconds: 1),
+        onTimeout: () => entry.file,
+      );
+    }
+    return job.task;
+  }
 
-    if (url.startsWith('file://')) {
-      final local = File(filePathOf(url));
+  Future<File> _readOrDownload(
+    JarCacheSpec spec,
+    JarCacheEntry entry, {
+    required bool refresh,
+    required bool force,
+  }) async {
+    final file = entry.file;
+    final cached = file.existsSync() && file.lengthSync() >= 1024;
+    if (spec.url.startsWith('file://')) {
+      if (cached) return file;
+      final local = File(filePathOf(spec.url));
       if (!local.existsSync()) {
         throw SourceException('本地 JAR 不存在：${local.path}');
       }
-      local.copySync(file.path);
-      return file;
+      return local.copy(file.path);
     }
-
-    // 同一 jar 可能被多个站点同时触发（首页 / 搜索并发）：只允许一个下载任务，
-    // 其余等待后直接复用，避免多个请求同时写同一个 `.part` 临时文件。
-    final pendingDownload = _jarRefreshLocks[key];
-    if (pendingDownload != null) {
-      await pendingDownload;
-      return _rawJar(site);
-    }
-    final downloadLock = Completer<void>();
-    _jarRefreshLocks[key] = downloadLock.future;
-    try {
-      // 等锁期间另一个调用可能已经下载完成。
-      if (file.existsSync() && file.lengthSync() > 1024) {
-        final actual = await _fileMd5(file);
-        if (expectMd5.isEmpty ||
-            actual == expectMd5 ||
-            await _looksLikeSpiderJar(file)) {
-          return file;
-        }
+    if (cached && !refresh) {
+      // 未开启自动订阅刷新、后来切换的仓，在本次会话首次使用时也检查一次。
+      final checked = _checkedJars[spec.key];
+      if (checked != null &&
+          DateTime.now().difference(checked) < const Duration(days: 7)) {
+        return file;
       }
-      await _downloadJarWithFallbacks(
-        url,
-        file,
-        expectMd5,
-        acceptValidOnMd5Mismatch: true,
-      );
-      return file;
-    } finally {
-      _jarRefreshLocks.remove(key);
-      if (!downloadLock.isCompleted) downloadLock.complete();
     }
-  }
-
-  static const _jarRefreshInterval = Duration(days: 7);
-
-  bool _jarCheckFresh(File stamp) {
-    if (!stamp.existsSync()) return false;
-    return DateTime.now().difference(stamp.lastModifiedSync()) <
-        _jarRefreshInterval;
-  }
-
-  void _touchJarStamp(File stamp) {
-    try {
-      stamp.writeAsStringSync(DateTime.now().toIso8601String());
-    } catch (_) {
-      // 时间戳写不进去不影响播放；下次会重新检查
-    }
-  }
-
-  /// jar 内容变了：作废转换产物、加固壳 payload 与内存索引，下次调用重新生成。
-  Future<void> _invalidateJarArtifacts(String key) async {
-    _converted.remove(key);
-    _payloadIndexCache.remove(key);
-    _brokenPayloads.removeWhere(
-      (path) => path.contains(
-        '${p.separator}payloads${p.separator}$key${p.separator}',
-      ),
+    if (!cached && await spec.reuseLegacyFile(file)) return file;
+    final fresh = File(
+      '${file.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.refresh',
     );
     try {
-      final root = await _cacheDir();
-      final converted = Directory(p.join(root.path, 'converted'));
-      if (converted.existsSync()) {
-        for (final entity in converted.listSync()) {
-          if (entity is! File) continue;
-          if (_convertedKeyOf(p.basenameWithoutExtension(entity.path)) == key ||
-              p.basename(entity.path).startsWith('$key.')) {
-            try {
-              entity.deleteSync();
-            } catch (_) {
-              // 被占用时忽略
-            }
+      final etag = await _downloadJarWithFallbacks(
+        spec.url,
+        fresh,
+        spec.md5,
+        refreshing: cached,
+        etag: cached && !force ? entry.etag : '',
+      );
+      _checkedJars[spec.key] = DateTime.now();
+      if (etag == null) {
+        entry.publish(); // HTTP 304，只更新时间戳。
+        return file;
+      }
+      final digest = await _fileMd5(fresh);
+      final changed = cached && digest != await _fileMd5(file);
+      final next = JarCacheEntry(
+        entry.directory,
+        spec.key,
+        revision: changed || entry.revision.isNotEmpty ? digest : '',
+        etag: etag,
+      );
+      if (!cached || changed) {
+        // 不能先删除正在用的旧文件。所有派生缓存及加载器均按新文件名隔离。
+        fresh.renameSync(next.file.path);
+      }
+      next.publish();
+      if (changed) {
+        for (final key in _servePools.keys.toList()) {
+          if (key.split('|').first == entry.versionKey) {
+            await _closeServePool(key);
           }
         }
+        _warmed.clear();
+        _alistReady.clear();
+        _alistSkipped.clear();
+        _scanSourceKey = null;
+        AppLog.i('jar', '已切换到新版 JAR ${spec.key}');
       }
-      final payloads = Directory(p.join(root.path, 'payloads', key));
-      if (payloads.existsSync()) payloads.deleteSync(recursive: true);
+      return next.file;
     } catch (_) {
-      // 缓存清理失败不影响重新下载后的运行
+      if (!cached) rethrow;
+      _checkedJars[spec.key] = DateTime.now();
+      AppLog.w('jar', '检查更新失败，继续使用本地 JAR ${spec.key}');
+      return file;
+    } finally {
+      try {
+        if (fresh.existsSync()) fresh.deleteSync();
+      } catch (_) {}
     }
   }
 
-  Future<void> _downloadJarWithFallbacks(
+  /// 返回源站的 ETag（没有时为空），304 则返回 null。
+  Future<String?> _downloadJarWithFallbacks(
     String url,
     File dest,
     String expectMd5, {
-
-    /// 声明的 md5 与源站实际内容不一致时，若文件本身是有效 JAR 仍然采用。
-    /// 很多订阅的 md5 是作者打包时的旧值，CDN 每次重打包都会变
-    /// （实测同一 URL 多次下载长度相同但 md5 不同），严格校验会导致
-    /// 每次启动都重新下载、最后还加载失败。
-    bool acceptValidOnMd5Mismatch = false,
+    required bool refreshing,
+    required String etag,
   }) async {
-    // GitHub raw 被墙时优先走 jsDelivr；注意有的 spider 是 jar 改名成 .txt 的。
-    final targets = <String>[...githubMirrorUrls(url), url];
+    // 已有缓存直接向原站验证，避免把镜像的旧版本误当更新；失败保留本地包。
+    if (refreshing) {
+      return _downloadJar(
+        url,
+        dest,
+        expectMd5,
+        '',
+        etag: etag,
+        refreshing: true,
+      );
+    }
+    final targets = <String>[
+      ...githubMirrorUrls(url),
+      url,
+      if (requiresDex && url.startsWith('https://github.com/')) ...[
+        'https://ghfast.top/$url',
+        'https://gh-proxy.com/$url',
+      ],
+    ];
     // http 源额外试一次 https：部分网络会拦截明文 HTTP。
     final parsed = Uri.tryParse(url);
     if (parsed != null && parsed.scheme == 'http') {
@@ -1913,15 +2514,14 @@ class JarSpiderService {
         final tag = mode.useDoh ? 'DoH ' : '';
         for (var round = 0; round < 2; round++) {
           try {
-            await _downloadJar(
+            final validator = await _downloadJar(
               target,
               dest,
               expectMd5,
               mode.useProxy ? proxy : '',
               useDoh: mode.useDoh,
-              acceptValidOnMd5Mismatch: acceptValidOnMd5Mismatch,
             );
-            return;
+            return target == url ? validator : '';
           } on _JarChecksumException catch (e) {
             errors.add(e.message);
             // 校验失败多半是下到了错误页，重连再试一次
@@ -1938,7 +2538,7 @@ class JarSpiderService {
             errors.add('${tag}TLS 握手失败（${e.message}）');
             // 部分源站使用系统根证书链不全的证书，正常校验会直接失败；
             // 只对 JAR 下载改用宽松 TLS 再试一次，别让整份订阅的站点全挂。
-            if (!mode.useDoh) {
+            if (!mode.useDoh && !requiresDex) {
               try {
                 AppLog.w(
                   'jar',
@@ -1950,9 +2550,8 @@ class JarSpiderService {
                   expectMd5,
                   mode.useProxy ? proxy : '',
                   allowBadCert: true,
-                  acceptValidOnMd5Mismatch: acceptValidOnMd5Mismatch,
                 );
-                return;
+                return '';
               } on _JarChecksumException catch (retry) {
                 errors.add('证书宽松重试：${retry.message}');
                 break;
@@ -1988,17 +2587,18 @@ class JarSpiderService {
     throw SourceException('JAR 下载失败${host.isEmpty ? '' : '（$host）'}：$detail');
   }
 
-  Future<void> _downloadJar(
+  Future<String?> _downloadJar(
     String url,
     File file,
     String expectMd5,
     String proxy, {
     bool useDoh = false,
     bool allowBadCert = false,
-    bool acceptValidOnMd5Mismatch = false,
+    bool refreshing = false,
+    String etag = '',
   }) async {
     final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 20);
+    client.connectionTimeout = Duration(seconds: refreshing ? 5 : 20);
     client.idleTimeout = const Duration(seconds: 20);
     if (allowBadCert) {
       client.badCertificateCallback = (cert, host, port) => true;
@@ -2021,13 +2621,20 @@ class JarSpiderService {
       // 关掉压缩，才能用 content-length 判断是否下完整。
       req.headers.set('Accept-Encoding', 'identity');
       req.headers.set('Cache-Control', 'no-cache');
+      if (etag.isNotEmpty) req.headers.set(HttpHeaders.ifNoneMatchHeader, etag);
       // WebDAV / 坚果云订阅把账号密码写在地址里，jar 与订阅同源同权限：
       // `HttpClient` 不会自动把 `Uri.userInfo` 转成请求头，不补这一步会 401。
       final auth = AppHttp.authHeadersOf(targetUri);
       if (auth.isNotEmpty) {
         req.headers.set('Authorization', auth['authorization']!);
       }
-      final res = await req.close().timeout(const Duration(seconds: 30));
+      final res = await req.close().timeout(
+        Duration(seconds: refreshing ? 8 : 30),
+      );
+      if (res.statusCode == HttpStatus.notModified && etag.isNotEmpty) {
+        await res.drain<void>();
+        return null;
+      }
       if (res.statusCode != 200) {
         await res.drain<void>();
         throw SourceException('HTTP ${res.statusCode}');
@@ -2036,7 +2643,9 @@ class JarSpiderService {
       final sink = tmp.openWrite();
       var received = 0;
       try {
-        await for (final chunk in res.timeout(const Duration(seconds: 60))) {
+        await for (final chunk in res.timeout(
+          Duration(seconds: refreshing ? 8 : 60),
+        )) {
           sink.add(chunk);
           received += chunk.length;
         }
@@ -2048,18 +2657,18 @@ class JarSpiderService {
         throw SourceException('下载不完整（$received/$expected 字节）');
       }
       if (received < 1024) throw SourceException('内容过小，源可能已失效');
+      if (!await _looksLikeSpiderJar(tmp)) {
+        throw const _JarChecksumException('下载内容不是有效的蜘蛛 JAR');
+      }
       if (expectMd5.isNotEmpty && await _fileMd5(tmp) != expectMd5) {
-        if (!acceptValidOnMd5Mismatch || !await _looksLikeSpiderJar(tmp)) {
-          throw const _JarChecksumException('md5 校验不通过');
-        }
         AppLog.w(
           'jar',
           'JAR 声明 md5 与源站内容不一致，文件结构有效，按实际内容使用 '
               '${redactUrl(url)}',
         );
       }
-      if (file.existsSync()) file.deleteSync();
       tmp.renameSync(file.path);
+      return res.headers.value(HttpHeaders.etagHeader) ?? '';
     } on SourceException {
       rethrow;
     } on _JarChecksumException {
@@ -2196,7 +2805,14 @@ class JarSpiderService {
   /// 用来在声明 md5 与源站不一致时区分「源站重新打包」和「下到了错误页」。
   Future<bool> _looksLikeSpiderJar(File file) async {
     try {
-      return isSpiderJarBytes(file.readAsBytesSync());
+      final bytes = await file.readAsBytes();
+      if (requiresDex) {
+        return ZipDecoder()
+            .decodeBytes(bytes)
+            .files
+            .any((e) => e.isFile && e.name == 'classes.dex');
+      }
+      return isSpiderJarBytes(bytes);
     } catch (_) {
       return false;
     }
@@ -2350,8 +2966,7 @@ class JarSpiderService {
     return real.path;
   }
 
-  Future<String> _jarFor(SourceBean site) async {
-    final raw = await _rawJar(site);
+  Future<String> _jarFor(File raw) async {
     final key = p.basenameWithoutExtension(raw.path);
     final cached = _converted[key];
     if (cached != null && File(cached).existsSync()) return cached;
@@ -2421,7 +3036,7 @@ class JarSpiderService {
       return raw.path;
     }
     final java = await runtime.javaExecutable();
-    if (java.isEmpty) throw SourceException('缺少 JVM 运行时，请先在设置里下载');
+    if (java.isEmpty) throw SourceException('缺少 JVM 运行时，请重新安装应用后重试');
     final jvmDir = (await runtime.directory()).path;
     final d2jJars = Directory(p.join(jvmDir, 'd2j'))
         .listSync()
@@ -2432,6 +3047,11 @@ class JarSpiderService {
     if (d2jJars.isEmpty) throw SourceException('dex2jar 工具缺失，请重新安装 JVM 运行时');
 
     final part = File('${target.path}.part');
+    // DEX 里可能有超过 class 常量池 UTF8 上限（65535 字节）的字符串常量：dex2jar
+    // 遇到会抛 `UTF8 string too large`，并把常量池已损坏的 class 写进产物，导致
+    // 整份 jar 下所有源在共用初始化阶段一起挂掉。先把这类常量换成短占位符再转换，
+    // 转换完成后由 BigStrRepair 用 StringBuilder 分片拼回完整内容。
+    final prepatch = await _prepatchBigStrings(raw, part);
     final result = await _runProcess(java, [
       '-Xmx384m',
       '-XX:+UseSerialGC',
@@ -2440,7 +3060,7 @@ class JarSpiderService {
       '-cp',
       d2jJars,
       'com.googlecode.dex2jar.tools.Dex2jarCmd',
-      raw.path,
+      prepatch?.jar.path ?? raw.path,
       '-o',
       part.path,
       '--force',
@@ -2449,6 +3069,10 @@ class JarSpiderService {
       try {
         if (part.existsSync()) part.deleteSync();
       } catch (_) {}
+      prepatch?.dispose();
+      if (result.stderr.contains('java.nio.file.InvalidPathException')) {
+        throw SourceException('JAR 转换失败：Java 无法识别缓存文件路径，请检查路径中的特殊字符');
+      }
       final tail = result.stderr
           .trim()
           .split('\n')
@@ -2459,6 +3083,25 @@ class JarSpiderService {
     var product = part;
     final repaired = await _repairClasses(raw, part, java, d2jJars);
     if (repaired != null) product = repaired;
+
+    if (prepatch != null) {
+      try {
+        final restored = await _restoreBigStrings(
+          product,
+          prepatch.sidecar,
+          java,
+          d2jJars,
+        );
+        if (restored != null) {
+          try {
+            product.deleteSync();
+          } catch (_) {}
+          product = restored;
+        }
+      } finally {
+        prepatch.dispose();
+      }
+    }
 
     await _mergeAssets(raw, product);
 
@@ -2471,6 +3114,88 @@ class JarSpiderService {
     }
     _converted[key] = target.path;
     return target.path;
+  }
+
+  /// 把 jar 里 DEX 的超限字符串常量换成占位符，产出转换输入与还原用的 sidecar。
+  ///
+  /// 没有超限常量时返回 null（调用方照常用原 jar 转换，行为不变）。
+  Future<_DexPrepatch?> _prepatchBigStrings(File raw, File part) async {
+    try {
+      final archive = ZipDecoder().decodeBytes(raw.readAsBytesSync());
+      final out = Archive();
+      final hits = <DexBigStringHit>[];
+      var seq = 0;
+      var patched = false;
+      for (final f in archive.files) {
+        if (!f.isFile) continue;
+        final data = f.readBytes();
+        if (data == null) continue;
+        if (f.name.toLowerCase().endsWith('.dex')) {
+          final res = patchDexBigStrings(data, startIndex: seq);
+          seq += res.hits.length;
+          if (res.patched) {
+            patched = true;
+            hits.addAll(res.hits);
+            out.addFile(ArchiveFile.bytes(f.name, res.bytes));
+            continue;
+          }
+        }
+        out.addFile(ArchiveFile.bytes(f.name, data));
+      }
+      if (!patched) return null;
+      final jar = File('${part.path}.dexpatch.jar');
+      jar.writeAsBytesSync(ZipEncoder().encode(out), flush: true);
+      final sidecar = File('${part.path}.bigstr');
+      sidecar.writeAsBytesSync(encodeBigStringSidecar(hits), flush: true);
+      AppLog.w('jar', describeBigStringHits(hits));
+      return _DexPrepatch(jar, sidecar);
+    } catch (e) {
+      // 预修补只是为了让 dex2jar 不被一个常量卡死；失败就按原包转换。
+      AppLog.w('jar', 'DEX 超限字符串预修补跳过：$e');
+      return null;
+    }
+  }
+
+  /// 用 BigStrRepair 把产物里的占位符还原成完整字符串。
+  ///
+  /// 修复失败返回 null（调用方保留 dex2jar 产物，源会退化但不至于整包崩）。
+  Future<File?> _restoreBigStrings(
+    File product,
+    File sidecar,
+    String java,
+    String d2jJars,
+  ) async {
+    final jvmDir = (await runtime.directory()).path;
+    final tool = File(p.join(jvmDir, 'shims', 'bigstr-repair.jar'));
+    if (!tool.existsSync()) return null;
+    final work = File('${product.path}.bigstr.jar');
+    try {
+      final res = await _runProcess(java, [
+        '-Xmx384m',
+        '-XX:+UseSerialGC',
+        '-XX:TieredStopAtLevel=1',
+        '-Dfile.encoding=UTF-8',
+        '-cp',
+        '${tool.path};$d2jJars',
+        'com.kniephos.jarfix.BigStrRepair',
+        sidecar.path,
+        product.path,
+        work.path,
+      ], timeout: const Duration(minutes: 2));
+      if (res.exitCode == 0 &&
+          work.existsSync() &&
+          work.lengthSync() > 1024 &&
+          (await _zipNames(work)).any((n) => n.endsWith('.class'))) {
+        AppLog.i('jar', '超大字符串常量已还原：${res.stderr.trim()}');
+        return work;
+      }
+    } catch (_) {
+      // 还原失败保留 dex2jar 产物
+    }
+    try {
+      if (work.existsSync()) work.deleteSync();
+    } catch (_) {}
+    return null;
   }
 
   /// 修复 dex2jar 的「super 调用被转成自递归 invokespecial」与 NEW 抽象类误译。
@@ -2565,6 +3290,15 @@ class JarSpiderService {
         .where((f) => f.path.toLowerCase().endsWith('.jar'))
         .map((f) => f.path)
         .toList();
+    final asm = p.join(jvmDir, 'd2j', 'asm-9.5.jar');
+    String? jna;
+    if (Platform.isWindows) {
+      try {
+        jna = await _alistJna();
+      } on FileSystemException {
+        AppLog.w('jar', '无法读取 JNA，继续使用内存配置');
+      }
+    }
     return [
       // 纯 Java GoProxy 影子类：让壳的 Go 代理 /health 通过（ARM Go .so 桌面不加载）。
       p.join(shims, 'go-proxy-shim.jar'),
@@ -2573,8 +3307,14 @@ class JarSpiderService {
       p.join(shims, 'stubs.jar'),
       p.join(shims, 'okhttp4-compat.jar'),
       ...libs,
+      if (File(asm).existsSync()) asm,
+      ?jna,
     ];
   }
+
+  bool _persistSpiderPreferences(List<String> classpath) =>
+      Platform.isWindows &&
+      classpath.any((jar) => p.basename(jar).startsWith('jna-'));
 
   Future<void> _ensureNativeDirs() async {
     final root = p.join((await _cacheDir()).path, 'native');
@@ -2769,7 +3509,7 @@ class JarSpiderService {
     for (final dir in dirs) {
       if (out.length >= _payloadMaxCandidates) break;
       final dirKey = p.basename(dir.path);
-      if (dirKey == key) continue;
+      if (dirKey.split('.').first == key.split('.').first) continue;
       if (!dir.existsSync()) continue;
       final index = await _payloadIndex(dirKey);
       final files =
@@ -2857,10 +3597,12 @@ class JarSpiderService {
   ///
   /// 补丁类来自首次 unidbg 解包时 `NativeBridgeMain.patchRuntimeJar` 写在
   /// `<cache>/native/runtime_dex/<payload>.patched` 的产物（native → 载荷桥、
-  /// System.load → bridgeLoad）。没有它（或尚未下载加固壳支持）→ 返回 null，调用方
+  /// System.load → bridgeLoad）。没有它（或加固壳支持尚未准备好）→ 返回 null，调用方
   /// 按原 payload 运行（普通源不受影响）。
   Future<File?> _payloadShim(
     String payloadPath, {
+    required String java,
+    required String jvmDir,
     bool excludeAowuCrypto = false,
   }) async {
     try {
@@ -2882,15 +3624,24 @@ class JarSpiderService {
         patched[rel] = f;
       }
       if (patched.isEmpty) return null;
-      // 合成规则变更（保留真实 AwInit / 排除嗷呜 MyCrypto）后必须换文件名，
-      // 否则旧缓存会被复用。
-      final out = File(
-        '${payload.path}.shim${excludeAowuCrypto ? '3' : '2'}.jar',
-      );
+      final host = File(p.join(jvmDir, 'shims', 'spider-host.jar'));
+      final repairAvailable =
+          host.existsSync() &&
+          (await _zipNames(host)).contains('DexArrayCopyRepair.class');
+      // 只在宿主包含修复器时使用新缓存。仅更新源码的构建继续复用旧缓存。
+      final revision = (excludeAowuCrypto ? 3 : 2) + (repairAvailable ? 2 : 0);
+      final out = File('${payload.path}.shim$revision.jar');
       if (out.existsSync() &&
           out.lastModifiedSync().isAfter(payload.lastModifiedSync()) &&
           out.lastModifiedSync().isAfter(dir.statSync().modified)) {
         return out;
+      }
+      final pending = _payloadShimBuilds[out.path];
+      if (pending != null) {
+        await pending;
+        // 等待方不能盲信：前一个构建失败时 out 不存在，返回它等于把缺失文件
+        // 交给下游（表现为「载荷桥未就绪」）。
+        if (out.existsSync()) return out;
       }
       final bytes = buildPayloadShim(
         payload: payload,
@@ -2898,9 +3649,47 @@ class JarSpiderService {
         excludeAowuCrypto: excludeAowuCrypto,
       );
       if (bytes == null || bytes.isEmpty) return null;
-      final tmp = File('${out.path}.tmp');
-      tmp.writeAsBytesSync(bytes, flush: true);
-      tmp.renameSync(out.path);
+      final build = publishPayloadShim(
+        output: out,
+        bytes: bytes,
+        repair: repairAvailable
+            ? (input, fixed) async {
+                final result = await _runProcess(java, [
+                  // 与 _repairClasses 对齐：整包 payload 可能几 MB，全类 ASM 读写
+                  // 默认堆容易 OOM / 超时，超时会被当成「没修」静默跳过。
+                  '-Xmx384m',
+                  '-XX:+UseSerialGC',
+                  '-XX:TieredStopAtLevel=1',
+                  '-Dfile.encoding=UTF-8',
+                  '-cp',
+                  [
+                    host.path,
+                    p.join(jvmDir, 'd2j', '*'),
+                  ].join(Platform.isWindows ? ';' : ':'),
+                  'DexArrayCopyRepair',
+                  input.path,
+                  fixed.path,
+                ], timeout: const Duration(minutes: 2));
+                if (result.timedOut) {
+                  throw const FormatException('修复进程超时');
+                }
+                if (result.exitCode != 0) {
+                  throw FormatException(
+                    '退出码 ${result.exitCode}: ${shorten(result.stderr, 300)}',
+                  );
+                }
+                return result.stdout.trim() != 'unchanged';
+              }
+            : null,
+        isValidRepair: (file) async =>
+            (await _zipNames(file)).any((name) => name.endsWith('.class')),
+      );
+      _payloadShimBuilds[out.path] = build;
+      try {
+        await build;
+      } finally {
+        _payloadShimBuilds.remove(out.path);
+      }
       return out;
     } catch (_) {
       return null;
@@ -3449,8 +4238,14 @@ class JarSpiderService {
     bool allowPayloadRetry = true,
     void Function(JarServeHost host, String key)? serveHostListener,
     String? servePoolSuffix,
+    void Function(JarSpiderHost host, String text)? onActionHost,
     bool forceAowu = false,
+    Future<Map<String, String>?> Function(String)? alistPrompt,
+    _PlaybackScanAttempt? scanAttempt,
   }) async {
+    if (scanAttempt?.cancelled ?? false) {
+      throw SourceException('播放已取消');
+    }
     _checkSearchRound();
     if (!await runtime.installed()) {
       final result = await RuntimeInstallPrompt.instance.ensure(
@@ -3461,14 +4256,16 @@ class JarSpiderService {
       }
     }
     final java = await runtime.javaExecutable();
-    if (java.isEmpty) throw SourceException('JVM 运行时缺少 java.exe，请在设置中重新安装');
+    if (java.isEmpty) throw SourceException('JVM 运行时缺少 Java 可执行文件，请重新安装应用后重试');
     final jvmDir = (await runtime.directory()).path;
     await runtime.ensureShims();
     await _syncCreds(site);
 
-    final raw = await _rawJar(site);
+    final raw = await acquireJar(site);
     final key = p.basenameWithoutExtension(raw.path);
     final hasSo = await _jarHasSo(raw);
+    final interactiveLogin = method == 'alistLogin';
+    if (interactiveLogin && hasSo) return 'skipped';
     final className = _className(site);
     // 只有本次要调用的壳类确实是嗷呜系，才挂 aowu-shim；wex 的 WoggGuard
     // 不能被同一个聚合 jar 里的 Amns 类带偏。
@@ -3476,7 +4273,7 @@ class JarSpiderService {
     final realShim = hasSo ? await _realShellShim(raw, className) : null;
 
     // 加固壳且没有缓存 payload/内置真实实现：先确认 ARM 桥已安装，避免先花几分钟
-    // dex2jar 转换、最后才提示「需要下载加固壳支持」。
+    // dex2jar 转换、最后才提示「加固壳支持不可用」。
     if (hasSo && realShim == null) {
       final payloads = await _payloadCandidates(
         key,
@@ -3493,12 +4290,32 @@ class JarSpiderService {
       }
     }
 
-    final jar = await _jarFor(site);
+    final jar = await _jarFor(raw);
     final ext = enrichSpiderExt(site.ext, driveTokens?.call() ?? const {});
     final spiderDir = p.join((await _cacheDir()).path, 'spider');
 
     if (!hasSo) {
-      final classpath = await _baseShims(jvmDir);
+      final baseShims = await _baseShims(jvmDir);
+      String? jna;
+      final asm = p.join(jvmDir, 'd2j', 'asm-9.5.jar');
+      if (supportsAListLogin(site) && alistLoginOrigin(site.ext) != null) {
+        try {
+          if (await File(asm).exists()) jna = await _alistJna();
+        } on FileSystemException {
+          AppLog.w('jar', '无法读取 AList 登录依赖，继续普通蜘蛛调用');
+        }
+      }
+      if (interactiveLogin && jna == null) return 'skipped';
+      final classpath = [
+        ...baseShims,
+        if (jna != null && !baseShims.contains(jna)) jna,
+      ];
+      final alistProps = <String>[];
+      if (jna != null) {
+        final support = await getApplicationSupportDirectory();
+        final credentials = p.join(support.path, 'spider-credentials');
+        alistProps.add('-Dmisatv.spider.credentialsDir=$credentials');
+      }
       // 播放（hold）也必须常驻：普通 jar 的 `playerContent` 同样会回
       // `http://127.0.0.1:9978/proxy?do=bili&…` 这类**宿主代理**地址
       // （哔哩合集 / csp_Bili 就是这样），一次性进程打完结果即退出，地址随即
@@ -3517,10 +4334,15 @@ class JarSpiderService {
             heap: '256m',
             timeout: Duration(seconds: site.timeout + 120),
             jvmDir: jvmDir,
-            extraProps: await _proxyProps(jar),
+            extraProps: [...alistProps, ...await _proxyProps(jar)],
+            onActionHost: onActionHost,
+            scanAttempt: scanAttempt,
           );
         } on SourceException catch (e) {
-          await _releasePlayHost();
+          if (onActionHost == null) {
+            await _releasePlayHostForAttempt(scanAttempt);
+          }
+          if (scanAttempt?.cancelled ?? false) rethrow;
           // 拿不到常驻 host 时仍退回一次性进程：远程直链的源不受影响。
           AppLog.w(
             'jar',
@@ -3528,10 +4350,14 @@ class JarSpiderService {
                 'method=$method: ${shorten(e.message, 160)}',
           );
         }
-      } else {
+      } else if (!interactiveLogin) {
         try {
           return await _runServe(
-            key: servePoolSuffix == null ? key : '$key$servePoolSuffix',
+            key: servePoolKeyForJar(
+              jarKey: key,
+              alistLoginProfile: jna != null,
+              suffix: servePoolSuffix,
+            ),
             java: java,
             classpath: classpath,
             jar: jar,
@@ -3542,6 +4368,7 @@ class JarSpiderService {
             heap: '256m',
             timeout: Duration(seconds: site.timeout + 30),
             proxy: false,
+            extraProps: alistProps,
             serveHostListener: serveHostListener,
           );
         } on ServeHostException {
@@ -3557,8 +4384,12 @@ class JarSpiderService {
         ext: ext,
         args: args,
         heap: '256m',
-        timeout: Duration(seconds: site.timeout + 30),
+        timeout: interactiveLogin
+            ? const Duration(minutes: 3)
+            : Duration(seconds: site.timeout + 30),
         jvmDir: jvmDir,
+        extraProps: alistProps,
+        alistPrompt: alistPrompt,
       );
     }
 
@@ -3588,9 +4419,14 @@ class JarSpiderService {
             timeout: Duration(seconds: site.timeout + 120),
             jvmDir: jvmDir,
             extraProps: [...baseProps, ...await _proxyProps(jar)],
+            onActionHost: onActionHost,
+            scanAttempt: scanAttempt,
           );
         } on SourceException catch (e) {
-          await _releasePlayHost();
+          if (onActionHost == null) {
+            await _releasePlayHostForAttempt(scanAttempt);
+          }
+          if (scanAttempt?.cancelled ?? false) rethrow;
           // 内置实现与当前壳版本不匹配 → 继续走下面的 payload / 原生路径
           if (!_shimMiss(e.message)) rethrow;
         }
@@ -3667,7 +4503,12 @@ class JarSpiderService {
       for (var index = 0; index < payloads.length; index++) {
         final payload = payloads[index];
         final shim = native.ready
-            ? await _payloadShim(payload, excludeAowuCrypto: aowu)
+            ? await _payloadShim(
+                payload,
+                java: java,
+                jvmDir: jvmDir,
+                excludeAowuCrypto: aowu,
+              )
             : null;
         final aowuShim = aowu ? await _aowuPayloadShim(payload) : null;
         final classes = shim?.path ?? aowuShim?.path ?? payload;
@@ -3692,6 +4533,8 @@ class JarSpiderService {
               ),
               jvmDir: jvmDir,
               extraProps: [...baseProps, ...await _proxyProps(jar)],
+              scanAttempt: scanAttempt,
+              onActionHost: onActionHost,
             );
             if (text.trim().isNotEmpty) {
               final used = ownSet.contains(payload)
@@ -3701,6 +4544,7 @@ class JarSpiderService {
             }
             return text;
           } on SourceException catch (e) {
+            if (scanAttempt?.cancelled ?? false) rethrow;
             final incompatible = _payloadIncompatible(e.message);
             final candidateFailure =
                 _shimMiss(e.message) ||
@@ -3784,7 +4628,12 @@ class JarSpiderService {
       if (available.isNotEmpty) {
         final first = available.first;
         final shim = native.ready
-            ? await _payloadShim(first, excludeAowuCrypto: aowu)
+            ? await _payloadShim(
+                first,
+                java: java,
+                jvmDir: jvmDir,
+                excludeAowuCrypto: aowu,
+              )
             : null;
         final aowuShim = aowu ? await _aowuPayloadShim(first) : null;
         final classes = shim?.path ?? aowuShim?.path ?? first;
@@ -3843,22 +4692,26 @@ class JarSpiderService {
     final unlock = Completer<void>();
     _nativeGate = unlock.future;
     await previousGate;
-    _checkSearchRound();
     try {
-      if ((await _payloadCandidates(
-        key,
-        className: className,
-        preferAssets: true,
-      )).isNotEmpty) {
+      _checkSearchRound();
+      if (allowPayloadRetry &&
+          (await _payloadCandidates(
+            key,
+            className: className,
+            preferAssets: true,
+          )).isNotEmpty) {
+        unlock.complete();
         return await _invoke(
           site,
           method,
           args,
           hold: hold,
-          allowPayloadRetry: allowPayloadRetry,
+          allowPayloadRetry: false,
           serveHostListener: serveHostListener,
           servePoolSuffix: servePoolSuffix,
+          onActionHost: onActionHost,
           forceAowu: forceAowu,
+          scanAttempt: scanAttempt,
         );
       }
       final armReady = await ArmBridgeRuntime.instance.installed();
@@ -3873,7 +4726,7 @@ class JarSpiderService {
       await _ensureNativeDirs();
       final bridge = await runtime.ensureBridgeJar();
       final uniJars = await ArmBridgeRuntime.instance.jarPaths();
-      if (uniJars.isEmpty) throw SourceException('加固壳支持不完整，请在设置中重新下载');
+      if (uniJars.isEmpty) throw SourceException('加固壳支持不完整，请重新安装应用后重试');
       final startedAt = DateTime.now().millisecondsSinceEpoch;
       final nativeProps = [
         '-Dtvbox.native.backend=dynarmic',
@@ -3909,12 +4762,17 @@ class JarSpiderService {
             timeout: const Duration(seconds: 300),
             jvmDir: jvmDir,
             extraProps: nativeProps,
+            scanAttempt: scanAttempt,
+            onActionHost: onActionHost,
           );
           await _cachePayload(key, startedAt, className: className);
-          if (text.trim().isNotEmpty) return text;
+          if (onActionHost != null || text.trim().isNotEmpty) return text;
         } on SourceException catch (e) {
+          if (scanAttempt?.cancelled ?? false) rethrow;
           nativeError = e.message;
-          await _releasePlayHost();
+          if (onActionHost == null) {
+            await _releasePlayHostForAttempt(scanAttempt);
+          }
         }
         // 原生常驻失败（模拟器兼容层/壳看门狗）时仍要跑一次**一次性**原生：
         // 它的结果地址不可用于播放，但这次调用会让壳把 payload 解出来并落进
@@ -3934,6 +4792,7 @@ class JarSpiderService {
             extraProps: nativeProps,
           );
         } on SourceException catch (e) {
+          if (scanAttempt?.cancelled ?? false) rethrow;
           if (nativeError.isEmpty) nativeError = e.message;
         } finally {
           await _cachePayload(key, startedAt, className: className);
@@ -3947,6 +4806,7 @@ class JarSpiderService {
               className: className,
               preferAssets: true,
             )).isNotEmpty) {
+          unlock.complete();
           return await _invoke(
             site,
             method,
@@ -3955,7 +4815,9 @@ class JarSpiderService {
             allowPayloadRetry: false,
             serveHostListener: serveHostListener,
             servePoolSuffix: servePoolSuffix,
+            onActionHost: onActionHost,
             forceAowu: forceAowu,
+            scanAttempt: scanAttempt,
           );
         }
         throw SourceException(
@@ -3997,6 +4859,7 @@ class JarSpiderService {
               className: className,
               preferAssets: true,
             )).isNotEmpty) {
+          unlock.complete();
           return await _invoke(
             site,
             method,
@@ -4005,13 +4868,15 @@ class JarSpiderService {
             allowPayloadRetry: false,
             serveHostListener: serveHostListener,
             servePoolSuffix: servePoolSuffix,
+            onActionHost: onActionHost,
             forceAowu: forceAowu,
+            scanAttempt: scanAttempt,
           );
         }
         rethrow;
       }
     } finally {
-      unlock.complete();
+      if (!unlock.isCompleted) unlock.complete();
     }
   }
 
@@ -4028,7 +4893,12 @@ class JarSpiderService {
     bool allowPayloadRetry = true,
     void Function(JarServeHost host, String key)? serveHostListener,
     String? servePoolSuffix,
+    _PlaybackScanAttempt? scanAttempt,
+    void Function(JarSpiderHost host, String text)? onActionHost,
   }) async {
+    if (scanAttempt?.cancelled ?? false) {
+      throw SourceException('播放已取消');
+    }
     _checkSearchRound();
     try {
       return await _invoke(
@@ -4039,14 +4909,20 @@ class JarSpiderService {
         allowPayloadRetry: allowPayloadRetry,
         serveHostListener: serveHostListener,
         servePoolSuffix: servePoolSuffix,
+        scanAttempt: scanAttempt,
+        onActionHost: onActionHost,
       );
     } on SourceException catch (e) {
+      if (scanAttempt?.cancelled ?? false) rethrow;
+      if (supportsAListLogin(site) && e.message.contains(_alistExpired)) {
+        _alistReady.remove(site.key);
+      }
       if (!_looksLikeAowuError(e.message)) rethrow;
       final className = _className(site);
       if (_jarHasAowu(className)) rethrow;
       File? raw;
       try {
-        raw = await _rawJar(site);
+        raw = await acquireJar(site);
       } catch (_) {
         raw = null;
       }
@@ -4072,7 +4948,9 @@ class JarSpiderService {
         allowPayloadRetry: false,
         serveHostListener: serveHostListener,
         servePoolSuffix: servePoolSuffix,
+        onActionHost: onActionHost,
         forceAowu: true,
+        scanAttempt: scanAttempt,
       );
     }
   }
@@ -4090,7 +4968,15 @@ class JarSpiderService {
     required Duration timeout,
     required String jvmDir,
     List<String> extraProps = const [],
+    _PlaybackScanAttempt? scanAttempt,
+    void Function(JarSpiderHost host, String text)? onActionHost,
   }) async {
+    final playbackScanDialogs =
+        scanAttempt != null &&
+        method == 'playerContent' &&
+        args.isNotEmpty &&
+        _usesWindowsNativePlaybackScan(args.first);
+    final persistSpiderPreferences = _persistSpiderPreferences(classpath);
     final argv = <String>[
       '-noverify',
       '-Xms16m',
@@ -4104,6 +4990,8 @@ class JarSpiderService {
       '-Dfile.encoding=UTF-8',
       '-Dsun.stdout.encoding=UTF-8',
       '-Dsun.stderr.encoding=UTF-8',
+      if (playbackScanDialogs) '-Dmisatv.spider.playbackScanDialogs=true',
+      if (persistSpiderPreferences) '-Dmisatv.spider.persistPreferences=true',
       '--add-opens=java.base/java.lang=ALL-UNNAMED',
       '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED',
       '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED',
@@ -4128,12 +5016,29 @@ class JarSpiderService {
       ...args,
     ];
     argv.insert(0, await _jvmErrorFile());
+    if (scanAttempt?.cancelled ?? false) {
+      throw SourceException('播放已取消');
+    }
+    final environment = _spiderUtf8Environment(argv, [ext, ...args]);
     try {
       final host = await JarSpiderHost.start(
         java: java,
         argv: argv,
+        environment: environment,
         timeout: timeout,
+        allowEmptyResult: onActionHost != null,
       );
+      if (scanAttempt?.cancelled ?? false) {
+        await host.close();
+        throw SourceException('播放已取消');
+      }
+      if (playbackScanDialogs) {
+        _pendingPlayHost = host;
+        host.onPlaybackUserCancel = () => scanAttempt.cancelled = true;
+        final dialogs = _JarPlaybackDialogBridge(host);
+        host.onEvent = dialogs.onEvent;
+        host.onClosed = dialogs.close;
+      }
       // JVM 会先在 stderr 报实际绑定端口（[host-proxy] listening port=）；
       // 还没报到时用确定性端口兜底，报到了就不覆盖（端口冲突会退化到临时端口）。
       //
@@ -4153,6 +5058,10 @@ class JarSpiderService {
       } catch (e) {
         final tail = host.errorTail;
         await host.close();
+        if (identical(_pendingPlayHost, host)) _pendingPlayHost = null;
+        if (scanAttempt?.cancelled ?? false) {
+          throw SourceException('扫码授权已取消');
+        }
         // 只有真正的 JVM 崩溃才算 payload 不兼容；蜘蛛自己的业务异常（如
         // JSONException: JSONObject["data"] not found）不能把候选包丢掉，
         // 否则整个会话都会退化成一次性进程（取流地址随进程退出立即失效）。
@@ -4177,9 +5086,10 @@ class JarSpiderService {
               : friendly,
         );
       }
-      if (text.isEmpty) {
+      if (text.isEmpty && onActionHost == null) {
         final tail = host.errorTail;
         await host.close();
+        if (identical(_pendingPlayHost, host)) _pendingPlayHost = null;
         final message = await _errorText('', tail);
         AppLog.e(
           'jar',
@@ -4187,12 +5097,22 @@ class JarSpiderService {
         );
         throw SourceException(message);
       }
+      if (scanAttempt?.cancelled ?? false) {
+        await host.close();
+        if (identical(_pendingPlayHost, host)) _pendingPlayHost = null;
+        throw SourceException('扫码授权已取消');
+      }
       AppLog.i(
         'jar',
         '--hold 就绪 class=$className method=$method pid=${host.pid} '
             'proxy=${host.proxyPort}',
       );
-      _playHost = host;
+      if (onActionHost != null) {
+        onActionHost(host, text);
+      } else {
+        _playHost = host;
+      }
+      if (identical(_pendingPlayHost, host)) _pendingPlayHost = null;
       return text;
     } on ProcessException catch (e) {
       throw SourceException('JVM 启动失败：${e.message}');
@@ -4342,6 +5262,8 @@ class JarSpiderService {
           '-Dfile.encoding=UTF-8',
           '-Dsun.stdout.encoding=UTF-8',
           '-Dsun.stderr.encoding=UTF-8',
+          if (_persistSpiderPreferences(classpath))
+            '-Dmisatv.spider.persistPreferences=true',
           '--add-opens=java.base/java.lang=ALL-UNNAMED',
           '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED',
           '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED',
@@ -4506,6 +5428,7 @@ class JarSpiderService {
     required Duration timeout,
     required String jvmDir,
     List<String> extraProps = const [],
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
     _checkSearchRound();
     await _acquireOneShotSlot();
@@ -4523,6 +5446,7 @@ class JarSpiderService {
         timeout: _effectiveTimeout(timeout),
         jvmDir: jvmDir,
         extraProps: extraProps,
+        alistPrompt: alistPrompt,
       );
     } finally {
       _releaseOneShotSlot();
@@ -4541,7 +5465,11 @@ class JarSpiderService {
     required Duration timeout,
     required String jvmDir,
     List<String> extraProps = const [],
+    Future<Map<String, String>?> Function(String)? alistPrompt,
   }) async {
+    final useHost = extraProps.any(
+      (prop) => prop.startsWith('-Dmisatv.spider.credentialsDir='),
+    );
     final argv = <String>[
       '-noverify',
       '-Xms16m',
@@ -4555,6 +5483,8 @@ class JarSpiderService {
       '-Dfile.encoding=UTF-8',
       '-Dsun.stdout.encoding=UTF-8',
       '-Dsun.stderr.encoding=UTF-8',
+      if (_persistSpiderPreferences(classpath))
+        '-Dmisatv.spider.persistPreferences=true',
       '--add-opens=java.base/java.lang=ALL-UNNAMED',
       '--add-opens=java.base/java.lang.reflect=ALL-UNNAMED',
       '--add-opens=java.base/java.lang.invoke=ALL-UNNAMED',
@@ -4570,7 +5500,7 @@ class JarSpiderService {
       ...ProxyRuntime.instance.jvmProps,
       '-cp',
       classpath.join(';'),
-      'SpiderRunner',
+      useHost ? 'SpiderHost' : 'SpiderRunner',
       jar,
       className,
       method,
@@ -4578,14 +5508,28 @@ class JarSpiderService {
       ...args,
     ];
     argv.insert(0, await _jvmErrorFile());
+    final environment = useHost
+        ? _spiderUtf8Environment(argv, [ext, ...args])
+        : null;
     try {
-      final result = await _runProcess(java, argv, timeout: timeout);
+      final result = await _runProcess(
+        java,
+        argv,
+        timeout: timeout,
+        alistPrompt: alistPrompt,
+        environment: environment,
+      );
       final stdoutText = result.stdout.trim();
       if (result.timedOut) {
         AppLog.e('jar', '一次性进程超时 class=$className method=$method');
         throw SourceException('JAR 蜘蛛执行超时（$method）');
       }
       if (result.exitCode != 0) {
+        // Source-only PRs still bundle the upstream host without the login bridge.
+        if (method == 'alistLogin' &&
+            result.stderr.contains('unknown method: alistLogin')) {
+          return 'skipped';
+        }
         if (_jvmCrashed(result.stderr)) {
           AppLog.e(
             'jar',
@@ -4609,6 +5553,23 @@ class JarSpiderService {
     } on ProcessException catch (e) {
       throw SourceException('JVM 启动失败：${e.message}');
     }
+  }
+
+  Map<String, String>? _spiderUtf8Environment(
+    List<String> argv,
+    List<String> invocation,
+  ) {
+    if (!Platform.isWindows) return null;
+    // Windows JDK 17 decodes argv using the native code page. Send a lossless
+    // copy of Unicode arguments while keeping argv compatible with older JARs.
+    final environment = <String, String>{
+      for (final (index, arg) in invocation.indexed)
+        if (arg.codeUnits.any((unit) => unit > 0x7f))
+          'MISATV_SPIDER_UTF8_ARG_$index': base64Encode(utf8.encode(arg)),
+    };
+    if (environment.isEmpty) return null;
+    argv.insert(0, '-Dmisatv.spider.utf8Args=true');
+    return environment;
   }
 
   Future<List<String>> _proxyProps(String jarPath) async {
@@ -4644,9 +5605,29 @@ class JarSpiderService {
     String exe,
     List<String> args, {
     required Duration timeout,
+    Future<Map<String, String>?> Function(String)? alistPrompt,
+    Map<String, String>? environment,
   }) async {
-    final proc = await Process.start(exe, args);
-    final outFuture = proc.stdout.transform(utf8.decoder).join();
+    final proc = await Process.start(exe, args, environment: environment);
+    final stdout = proc.stdout.transform(utf8.decoder);
+    (Object, StackTrace)? promptError;
+    const promptPrefix = '[AListLogin] ';
+    final outFuture = alistPrompt == null
+        ? stdout.join()
+        : stdout.transform(const LineSplitter()).asyncMap((line) async {
+            if (!line.startsWith(promptPrefix)) return '$line\n';
+            try {
+              final credentials = await alistPrompt(
+                line.substring(promptPrefix.length),
+              );
+              proc.stdin.writeln(jsonEncode(credentials));
+              await proc.stdin.flush();
+            } catch (error, stack) {
+              promptError = (error, stack);
+              proc.kill();
+            }
+            return '';
+          }).join();
     final errFuture = proc.stderr.transform(utf8.decoder).join();
     // d2j / dex 修复 / 一次性 SpiderRunner 都属于内部运行时：应用崩溃时
     // 跟着 Job Object 一起结束，避免残留 java.exe 锁住缓存目录。
@@ -4669,6 +5650,8 @@ class JarSpiderService {
     try {
       err = await errFuture.timeout(const Duration(seconds: 10));
     } catch (_) {}
+    final failure = promptError;
+    if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
     return _ProcResult(
       exitCode: exitCode,
       stdout: out,
@@ -4815,7 +5798,17 @@ class JarSpiderService {
         .where((e) => !e.startsWith('... '))
         .where((e) => !e.startsWith('[android.'))
         .where((e) => !e.startsWith('[native-bridge]'))
-        .where((e) => !e.startsWith('[SpiderRunner]'))
+        // 宿主自己的日志行要丢，但 `.ERROR]` 那条是唯一可读结论，必须留下。
+        .where(
+          (e) =>
+              !(e.startsWith('[SpiderRunner]') &&
+                  !e.contains('[SpiderRunner.ERROR]')),
+        )
+        .where(
+          (e) =>
+              !(e.startsWith('[SpiderHost]') &&
+                  !e.contains('[SpiderHost.ERROR]')),
+        )
         .where((e) => !e.startsWith('[go-shim]'))
         .where((e) => !e.contains('PanDebug'))
         .where((e) => !e.contains('SpiderLog:'))
@@ -4823,8 +5816,8 @@ class JarSpiderService {
         .where((e) => !e.contains('Cannot run program "getprop"'))
         .toList();
     for (final line in lines) {
-      if (line.contains('[SpiderRunner.ERROR]')) {
-        return line.replaceFirst('[SpiderRunner.ERROR]', '').trim();
+      for (final tag in const ['[SpiderRunner.ERROR]', '[SpiderHost.ERROR]']) {
+        if (line.contains(tag)) return line.replaceFirst(tag, '').trim();
       }
     }
     if (text.contains('JSONObject["data"] not found') ||
@@ -4849,19 +5842,19 @@ class JarSpiderService {
       }
       final armReady = await ArmBridgeRuntime.instance.installed();
       return armReady
-          ? '加固壳的原生库没有装载成功（可重试一次；仍失败请在设置 → 播放中重新安装加固壳支持）'
-          : '该源需要加固壳支持（设置 → 播放 → 加固壳支持），下载完成后重试';
+          ? '加固壳的原生库没有装载成功（可重试一次；仍失败请重新安装应用）'
+          : '加固壳支持不完整，首次调用会自动准备；若持续失败请重新安装应用';
     }
     if (text.contains('DexNative') || text.contains('BaseSpiderGuard')) {
       final armReady = await ArmBridgeRuntime.instance.installed();
       return armReady
           ? '加固壳解包失败（DexNative / BaseSpiderGuard），请重试或查看设置中的加固壳支持'
-          : '该源是加固壳，需要先下载「加固壳支持」（设置 → 播放 → 加固壳支持）';
+          : '加固壳支持不完整，首次调用会自动准备；若持续失败请重新安装应用';
     }
     final noClass = RegExp(r'NoClassDefFoundError: ([^\s]+)').firstMatch(text);
     if (noClass != null &&
         noClass.group(1)!.startsWith('com/github/catvod/spider/')) {
-      return '该源需要加固壳支持（${noClass.group(1)}），请在设置 → 播放中下载';
+      return '加固壳支持不完整（${noClass.group(1)}），首次调用会自动准备；若持续失败请重新安装应用';
     }
     final missing = RegExp(r'Could not find or load main class (\S+)')
         .firstMatch(text);
@@ -4897,4 +5890,319 @@ class _ProcResult {
   final String stdout;
   final String stderr;
   final bool timedOut;
+}
+
+/// DEX 超限字符串预修补的临时产物：转换输入 jar + 还原用 sidecar。
+class _DexPrepatch {
+  const _DexPrepatch(this.jar, this.sidecar);
+
+  final File jar;
+  final File sidecar;
+
+  /// 清理临时文件；占用中就留到下次启动的缓存清理。
+  void dispose() {
+    for (final f in [jar, sidecar]) {
+      try {
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+    }
+  }
+}
+
+/// 一次 `action` 调用的完整结果。
+///
+/// [hasAction]：蜘蛛类是否实现了 `action(String)`（没实现就什么都不该发生）。
+/// [dialogShown]：调用后进程里是否新增了窗口，即蜘蛛自己弹了原生对话框。
+/// [activityAvailable]：壳的 `Init.getActivity()` 能否拿到当前 Activity（诊断用：
+/// 拿不到时蜘蛛弹不出对话框）。
+class JarActionOutcome {
+  const JarActionOutcome({
+    required this.text,
+    required this.hasAction,
+    required this.dialogShown,
+    this.activityAvailable = false,
+  });
+
+  /// `action` 的原始返回（web / msg 就在里面）。
+  final String text;
+
+  final bool hasAction;
+  final bool dialogShown;
+  final bool activityAvailable;
+}
+
+class _PlaybackScanAttempt {
+  _PlaybackScanAttempt({
+    required this.sourceKey,
+    required this.interactiveScan,
+  });
+
+  final String sourceKey;
+  final bool interactiveScan;
+  bool cancelled = false;
+}
+
+class _JarPlaybackDialogBridge {
+  _JarPlaybackDialogBridge(this._host);
+
+  final JarSpiderHost _host;
+  final Map<String, Completer<void>> _dismissals = {};
+  Future<void> _presentationTail = Future<void>.value();
+  bool _closed = false;
+
+  void onEvent(Map<String, dynamic> event) {
+    if (_closed || !_host.alive) {
+      close();
+      return;
+    }
+    final type = (event['ev'] ?? '').toString();
+    if (type == 'dialog') {
+      final dialog = SpiderDialogEvent.fromJson(event);
+      if (dialog.id.isEmpty) return;
+      // Playback authorization is the only native dialog exposed from a hold.
+      // Notices/progress dialogs must be dismissed so they cannot strand a source
+      // waiting for an interaction the desktop intentionally does not render.
+      if (dialog.image.isEmpty) {
+        unawaited(_host.sendUiCommand({'cmd': 'dismiss', 'dlg': dialog.id}));
+        return;
+      }
+      _host.markScanDialogUsed();
+      _host.extendFirstResultTimeout(const Duration(minutes: 2));
+      _host.extendPlaybackResultTimeout(const Duration(minutes: 2));
+      final dismissed = Completer<void>();
+      _dismissals[dialog.id] = dismissed;
+      final presenter = _spiderPlaybackDialogPresenter;
+      if (presenter == null) {
+        _host.onPlaybackUserCancel?.call();
+        unawaited(_host.sendUiCommand({'cmd': 'cancel', 'dlg': dialog.id}));
+        dismissed.complete();
+        return;
+      }
+      _presentationTail = _presentationTail
+          .then((_) async {
+            // A fast native dismissal or host exit can arrive before this queued route opens.
+            if (_closed || !_host.alive || dismissed.isCompleted) return;
+            await presenter(
+              dialog,
+              _JarDialogHost(_host, dialog.id),
+              dismissed.future,
+            );
+          })
+          .catchError((Object error, StackTrace stack) {
+            AppLog.w('jar', '播放授权对话框显示失败：$error');
+            _host.onPlaybackUserCancel?.call();
+            unawaited(_host.sendUiCommand({'cmd': 'cancel', 'dlg': dialog.id}));
+          });
+      return;
+    }
+    if (type == 'dialogDismissed') {
+      final id = (event['id'] ?? '').toString();
+      final dismissed = _dismissals.remove(id);
+      if (dismissed != null && !dismissed.isCompleted) dismissed.complete();
+    }
+  }
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    for (final dismissed in _dismissals.values) {
+      if (!dismissed.isCompleted) dismissed.complete();
+    }
+    _dismissals.clear();
+  }
+}
+
+class _JarDialogHost implements SpiderDialogHost {
+  _JarDialogHost(this._host, this._dialogId, {this.dismissAfterButton = false});
+
+  final JarSpiderHost _host;
+  final String _dialogId;
+  final bool dismissAfterButton;
+  bool _cancelSent = false;
+
+  @override
+  Future<void> click(String nodeId) => _send({'cmd': 'click', 'node': nodeId});
+
+  @override
+  Future<void> input(String nodeId, String text) =>
+      _send({'cmd': 'input', 'node': nodeId, 'text': text});
+
+  @override
+  Future<void> check(String nodeId, bool checked) =>
+      _send({'cmd': 'check', 'node': nodeId, 'checked': checked});
+
+  @override
+  Future<void> button(int which) async {
+    await _send({'cmd': 'button', 'dlg': _dialogId, 'which': which});
+    // Android's AlertDialog buttons dismiss after invoking their listeners.
+    if (dismissAfterButton) await dismiss(_dialogId);
+  }
+
+  @override
+  Future<void> dismiss(String dialogId) =>
+      _send({'cmd': 'dismiss', 'dlg': dialogId});
+
+  @override
+  Future<void> cancel(String dialogId) async {
+    if (dialogId != _dialogId || _cancelSent) return;
+    _cancelSent = true;
+    _host.onPlaybackUserCancel?.call();
+
+    await _send({'cmd': 'cancel', 'dlg': _dialogId});
+    // Older hosts only support dismiss. New hosts already removed the ID.
+    await dismiss(_dialogId);
+  }
+
+  Future<void> _send(Map<String, dynamic> command) =>
+      _host.sendUiCommand(command);
+}
+
+/// 配置中心原生对话框会话：把宿主推来的对话框事件转成流，并把用户操作回传宿主。
+///
+/// action 本身很快返回，对话框之后才异步弹出；本会话在「没有活动对话框且静默一小段」
+/// 后自动收尾（[dialogs] 流关闭），调用方 `await for` 渲染完即可 [close]。
+typedef JarConfigurationDialog = ({
+  SpiderDialogEvent event,
+  SpiderDialogHost host,
+  Future<void> dismissed,
+});
+
+class JarDialogSession {
+  JarDialogSession(this._host, this.resultText, {this.reloadLoginList});
+
+  final Future<JarDialogSession> Function()? reloadLoginList;
+  SpiderDialogEvent? _loginList;
+  final _scanIds = <String>{};
+  int _revision = 0;
+
+  // LoginShow builds its account rows once. Read them again from a fresh
+  // spider after the QR closes, keeping the original route and click IDs.
+  Future<void> _refreshLoginList(SpiderDialogEvent list, int revision) async {
+    bool current() =>
+        !_closed && revision == _revision && _dismissals.containsKey(list.id);
+    await Future<void>.delayed(const Duration(milliseconds: 450));
+    if (!current()) return;
+    JarDialogSession? fresh;
+    try {
+      fresh = await reloadLoginList!();
+      if (!current()) return;
+      final next = await fresh.dialogs.first.timeout(
+        const Duration(seconds: 6),
+      );
+      if (!current()) return;
+      final updates = <String, String>{};
+      bool collect(SpiderDialogNode old, SpiderDialogNode latest) {
+        if (old.type != latest.type ||
+            old.children.length != latest.children.length) {
+          return false;
+        }
+        if (old.isText && old.type != 'EditText') {
+          updates[old.id] = fresh!.nodeTexts.value[latest.id] ?? latest.text;
+        }
+        for (var i = 0; i < old.children.length; i++) {
+          if (!collect(old.children[i], latest.children[i])) return false;
+        }
+        return true;
+      }
+
+      final tree = next.event.tree;
+      if (tree != null && collect(list.tree!, tree)) {
+        _nodeTexts.value = {..._nodeTexts.value, ...updates};
+        AppLog.i('spider-action', '已重新读取 LoginShow 账号列表');
+      }
+    } catch (error) {
+      AppLog.w('spider-action', '刷新 LoginShow 失败：${error.runtimeType}');
+    } finally {
+      await fresh?.close();
+    }
+  }
+
+  final JarSpiderHost _host;
+  final String resultText;
+  final _dialogs = StreamController<JarConfigurationDialog>();
+  final _dismissals = <String, Completer<void>>{};
+  final _nodeTexts = ValueNotifier<Map<String, String>>(const {});
+
+  ValueListenable<Map<String, String>> get nodeTexts => _nodeTexts;
+  Timer? _idleTimer;
+  Future<void>? _closing;
+
+  bool get _closed => _closing != null;
+
+  Stream<JarConfigurationDialog> get dialogs => _dialogs.stream;
+
+  String get errorTail => _host.errorTail;
+
+  void start() {
+    _host.onEvent = _onEvent;
+    _host.onClosed = () => unawaited(close());
+    _scheduleIdleClose();
+  }
+
+  void _onEvent(Map<String, dynamic> event) {
+    if (_closed) return;
+    final type = event['ev'];
+    if (type == 'dialog') {
+      final dialog = SpiderDialogEvent.fromJson(event);
+      if (dialog.id.isEmpty || _dismissals.containsKey(dialog.id)) return;
+      _idleTimer?.cancel();
+      if (reloadLoginList != null) {
+        if (dialog.image.isNotEmpty) {
+          // A plain success message must not invalidate a pending refresh.
+          _revision++;
+          _scanIds.add(dialog.id);
+        } else if (dialog.tree != null) {
+          _loginList ??= dialog;
+        }
+      }
+      final dismissed = Completer<void>();
+      _dismissals[dialog.id] = dismissed;
+      _dialogs.add((
+        event: dialog,
+        host: _JarDialogHost(_host, dialog.id, dismissAfterButton: true),
+        dismissed: dismissed.future,
+      ));
+    } else if (type == 'dialogTextChanged') {
+      final nodes = event['nodes'];
+      final text = event['text'];
+      if (nodes is! List || text is! String) return;
+      final changes = {
+        for (final id in nodes.whereType<String>())
+          if (_nodeTexts.value[id] != text) id: text,
+      };
+      if (changes.isNotEmpty) {
+        _nodeTexts.value = {..._nodeTexts.value, ...changes};
+      }
+    } else if (type == 'dialogDismissed') {
+      final id = event['id'];
+      _dismissals.remove(id)?.complete();
+      if (id == _loginList?.id) _loginList = null;
+      final list = _loginList;
+      if (_scanIds.remove(id) && list != null && _scanIds.isEmpty) {
+        unawaited(_refreshLoginList(list, ++_revision));
+      }
+      _scheduleIdleClose();
+    }
+  }
+
+  void _scheduleIdleClose() {
+    _idleTimer?.cancel();
+    if (_closed || _dismissals.isNotEmpty) return;
+    _idleTimer = Timer(const Duration(seconds: 5), () => unawaited(close()));
+  }
+
+  Future<void> close() => _closing ??= Future<void>.microtask(_close);
+
+  Future<void> _close() async {
+    _idleTimer?.cancel();
+    _host.onEvent = null;
+    _host.onClosed = null;
+    for (final dismissed in _dismissals.values) {
+      dismissed.complete();
+    }
+    _dismissals.clear();
+    _nodeTexts.dispose();
+    unawaited(_dialogs.close());
+    await _host.close();
+  }
 }

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:pointycastle/export.dart';
 
 import '../core/net/url_utils.dart';
@@ -168,6 +169,63 @@ class ConfigParser {
     return -1;
   }
 
+  /// 苹果 CMS 采集接口直接返回影片页。只保存站点定义，不能把当天的
+  /// 影片列表当订阅快照，否则每次刷新都会产生无意义的历史版本。
+  static String decodeUrlSubscription(String raw, String url) {
+    final body = decodePayload(raw);
+    if (!body.contains('"list"') || !body.trimLeft().startsWith('{')) {
+      return body;
+    }
+    final api = normalizeHostUrl(url);
+    final uri = Uri.tryParse(api);
+    if (uri == null ||
+        !['http', 'https'].contains(uri.scheme) ||
+        uri.host.isEmpty) {
+      return body;
+    }
+    final dynamic root;
+    try {
+      root = jsonDecode(body);
+    } on FormatException {
+      return body;
+    }
+    const configKeys = ['sites', 'lives', 'live', 'urls', 'storeHouse'];
+    if (root is! Map ||
+        configKeys.any(root.containsKey) ||
+        (root.containsKey('code') && root['code'].toString() != '1')) {
+      return body;
+    }
+    final list = root['list'];
+    final classes = root['class'];
+    if (list is! List) return body;
+    final hasClasses =
+        classes is List &&
+        classes.any(
+          (c) => c is Map && c['type_id'] != null && c['type_name'] is String,
+        );
+    final hasVideos = list.any(
+      (v) => v is Map && v['vod_id'] != null && v['vod_name'] is String,
+    );
+    final isVodApi = RegExp(
+      r'/provide/vod/?$',
+      caseSensitive: false,
+    ).hasMatch(uri.path);
+    if (!isVodApi && !hasClasses) return body;
+    if (!hasVideos && !(isVodApi && hasClasses && list.isEmpty)) {
+      return body;
+    }
+    return jsonEncode({
+      'sites': [
+        {
+          'key': 'cms_${crypto.sha256.convert(utf8.encode(api))}',
+          'name': uri.host,
+          'type': 1,
+          'api': api,
+        },
+      ],
+    });
+  }
+
   static ParsedConfig parse(
     String content, {
     String baseUrl = '',
@@ -266,31 +324,83 @@ class ConfigParser {
     );
   }
 
+  /// 解析多仓列表。真实世界里的多仓文件不总是规整的 `{urls:[...]}`：
+  ///   · 顶层直接是数组 `[{name,url}, ...]`；
+  ///   · `urls` 与 `sites: []` 同时出现（多仓作者用空 sites 占位）；
+  ///   · 外层包一层 `{data:{urls:[...]}}` / `{config:{urls:[...]}}`；
+  ///   · `urls` 是 `{名称: 地址}` 映射。
+  /// 只要确实列出了子仓就按多仓处理，交给 [AppState] 决定懒加载。
   static List<MultiConfigEntry>? parseCollection(String text) {
     try {
-      final json = trimJsonObject(text);
+      final trimmed = text.trim();
+      // trimJsonObject 会把顶层数组的 `[` / `]` 剥掉，数组型多仓必须用原文。
+      final isArray = trimmed.startsWith('[');
+      final json = isArray ? trimmed : trimJsonObject(text);
       if (json.isEmpty) return null;
-      final decoded = parseJsonLenient(json);
-      if (decoded is! Map) return null;
-      final root = Map<String, dynamic>.from(decoded);
-      if (root.containsKey('sites') ||
-          !root.containsKey('urls') ||
-          root['urls'] is! List) {
+      dynamic decoded;
+      if (isArray) {
+        try {
+          decoded = jsonDecode(json);
+        } catch (_) {
+          try {
+            decoded = jsonDecode(repairJsonFull(json));
+          } catch (_) {
+            return null;
+          }
+        }
+      } else {
+        decoded = parseJsonLenient(json);
+      }
+      dynamic raw;
+      if (decoded is List) {
+        raw = decoded;
+      } else if (decoded is Map) {
+        final root = Map<String, dynamic>.from(decoded);
+        raw = root['urls'];
+        if (raw is! List && raw is! Map) {
+          for (final wrapperKey in const ['data', 'config']) {
+            final wrapper = root[wrapperKey];
+            if (wrapper is Map &&
+                (wrapper['urls'] is List || wrapper['urls'] is Map)) {
+              raw = wrapper['urls'];
+              break;
+            }
+          }
+        }
+      } else {
         return null;
       }
       final out = <MultiConfigEntry>[];
-      for (final element in root['urls'] as List) {
-        var name = '';
+      void add(dynamic element, {String fallbackName = ''}) {
+        var name = fallbackName;
         var url = '';
         if (element is Map) {
           final m = Map<String, dynamic>.from(element);
-          name = safeString(m, 'name');
+          name = safeString(m, 'name').isNotEmpty
+              ? safeString(m, 'name')
+              : fallbackName;
           url = safeString(m, 'url');
           if (url.isEmpty) url = safeString(m, 'api');
         } else if (element is String) {
           url = element;
         }
-        if (url.isNotEmpty) out.add(MultiConfigEntry(name: name, url: url));
+        url = url.trim();
+        if (url.isNotEmpty) {
+          out.add(MultiConfigEntry(name: name.trim(), url: url));
+        }
+      }
+
+      if (raw is List) {
+        for (final element in raw) {
+          add(element);
+        }
+      } else if (raw is Map) {
+        // {名称: 地址} 或 {名称: {url: 地址}}
+        raw.forEach((key, value) {
+          add(value, fallbackName: key.toString());
+        });
+      } else {
+        return null;
       }
       return out.isEmpty ? null : out;
     } catch (_) {
@@ -405,7 +515,7 @@ class ConfigParser {
       message = '已导入（JS 蜘蛛）';
     } else if (type == 3 && bean.isPySpider) {
       status = 'OK';
-      message = '已导入（PY 蜘蛛，首次使用需下载运行时）';
+      message = '已导入（PY 蜘蛛，首次使用自动准备运行时）';
     } else if (type == 3) {
       if (jarReady) {
         status = 'OK';
@@ -413,7 +523,7 @@ class ConfigParser {
       } else {
         status = 'DEGRADE';
         reason = 'UNSUPPORTED_JAR';
-        message = '降级：需先下载 JVM 运行时（设置 → 播放 → JVM 运行时）';
+        message = '降级：JVM 运行时不可用，请重新安装应用后重试';
       }
     } else if (type == 5) {
       status = 'OK';
@@ -563,10 +673,12 @@ class ConfigParser {
     if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(normalized)) {
       return content;
     }
-    final dir = normalized.substring(0, normalized.lastIndexOf('/') + 1);
-    if (dir.isEmpty) return content;
-    final dot = _resolveAgainst(dir, './');
-    final dotDot = _resolveAgainst(dir, '../');
+    // 以 URI 路径为基准。直接按最后一个斜杠截取会把无路径的域名截掉，
+    // 也会把查询参数或片段中的另一个地址误当作目录。
+    final base = Uri.tryParse(normalized);
+    if (base == null || base.host.isEmpty) return content;
+    final dot = base.resolve('./').toString();
+    final dotDot = base.resolve('../').toString();
     const sep = r'$$$';
 
     return content
@@ -576,14 +688,6 @@ class ConfigParser {
         .replaceAll("'../", "'$dotDot")
         .replaceAll(r'$$$./', '$sep$dot')
         .replaceAll(r'$$$../', '$sep$dotDot');
-  }
-
-  static String _resolveAgainst(String dir, String relative) {
-    try {
-      return Uri.parse(dir).resolve(relative).toString();
-    } catch (_) {
-      return dir;
-    }
   }
 
   static bool looksLikeSubscribeJson(String text) {
